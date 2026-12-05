@@ -253,7 +253,7 @@ class ToolsViewModel : ViewModel() {
         }
     }
 
-    // ---- Audio passthrough ----
+    // ---- Audio passthrough & Parametric Studio Controls ----
     fun startSleepTimer(minutes: Int) = ServiceLocator.playbackConnection.startSleepTimer(minutes)
     fun clearSleepTimer() = ServiceLocator.playbackConnection.clearSleepTimer()
     fun setCrossfade(enabled: Boolean) = viewModelScope.launch { settingsRepo.setCrossfade(enabled) }
@@ -263,10 +263,32 @@ class ToolsViewModel : ViewModel() {
     fun setBassBoost(enabled: Boolean) = viewModelScope.launch { settingsRepo.setBassBoost(enabled) }
     fun setBassBoostStrength(percent: Int) = viewModelScope.launch { settingsRepo.setBassBoostStrength(percent) }
     fun setLoudnessGainMb(gainMb: Int) = viewModelScope.launch { settingsRepo.setLoudnessGainMb(gainMb) }
+    fun setTargetLufs(lufs: Float) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { it.copy(loudnessEnabled = true, targetLufs = lufs.coerceIn(-22f, -8f)) }
+        settingsRepo.setEqualizer(true)
+    }
+    fun setCrossfeed(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { it.copy(crossfeedEnabled = enabled) }
+        if (enabled) settingsRepo.setEqualizer(true)
+    }
+    fun setCrossfeedStrength(percent: Int) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { it.copy(crossfeedEnabled = true, crossfeedStrength = percent.coerceIn(0, 100)) }
+        settingsRepo.setEqualizer(true)
+    }
+    fun setLimiterCeilingDb(ceiling: Float) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { it.copy(limiterEnabled = true, limiterCeilingDb = ceiling.coerceIn(-4f, -0.1f)) }
+    }
     fun setHeadphoneProfile(id: String) = viewModelScope.launch {
-        settingsRepo.setHeadphoneProfile(id)
+        val imported = settingsRepo.settings.first().importedHeadphones.firstOrNull { it.id == id }
+        settingsRepo.updateActiveStudioConfig {
+            if (imported != null) {
+                it.copy(headphoneProfileId = "", customHeadphone = imported)
+            } else {
+                it.copy(headphoneProfileId = id, customHeadphone = null)
+            }
+        }
         if (id.isNotBlank()) settingsRepo.setEqualizer(true)
-        val name = com.atlas.music.util.HeadphoneProfiles.byId(id)?.displayName ?: "None"
+        val name = imported?.name ?: com.atlas.music.util.HeadphoneProfiles.byId(id)?.displayName ?: "None"
         _state.value = _state.value.copy(lastEvent = "Headphones: $name")
     }
     fun setPreampDb(db: Float) = viewModelScope.launch { settingsRepo.setPreampDb(db) }
@@ -282,7 +304,129 @@ class ToolsViewModel : ViewModel() {
         settingsRepo.setEqualizer(true)
     }
     fun resetSoundCheck() = viewModelScope.launch { settingsRepo.setSoundCheck(0f, 0f) }
-    /** Reset every audio knob: presets off, bass boost off, loudness off, crossfade off, speed 1×. */
+
+    fun switchAbSlot(slot: com.atlas.music.dsp.AorBSlot) = viewModelScope.launch {
+        settingsRepo.setActiveStudioSlot(slot)
+        settingsRepo.setEqualizer(true)
+        _state.value = _state.value.copy(lastEvent = "Switched to Slot ${slot.name}")
+    }
+
+    fun copyActiveSlotToOther() = viewModelScope.launch {
+        val current = _state.value.settings.studioActiveSlot
+        val target = if (current == com.atlas.music.dsp.AorBSlot.A) "B" else "A"
+        settingsRepo.copyActiveSlotToOther()
+        _state.value = _state.value.copy(lastEvent = "Copied Slot ${current.name} → Slot $target")
+    }
+
+    fun addParametricBand() = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { cfg ->
+            val nextId = "p_${System.currentTimeMillis()}"
+            val newBand = com.atlas.music.dsp.ParametricBand(
+                id = nextId,
+                enabled = true,
+                type = com.atlas.music.dsp.ParametricFilterType.PEAK,
+                frequencyHz = 1000f,
+                gainDb = 0f,
+                q = 1.41f,
+            )
+            cfg.copy(parametricBands = cfg.parametricBands + newBand)
+        }
+        settingsRepo.setEqualizer(true)
+    }
+
+    fun updateParametricBand(updated: com.atlas.music.dsp.ParametricBand) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { cfg ->
+            val sanitized = updated.sanitized
+            cfg.copy(
+                parametricBands = cfg.parametricBands.map { b -> if (b.id == sanitized.id) sanitized else b },
+            )
+        }
+        settingsRepo.setEqualizer(true)
+    }
+
+    fun removeParametricBand(id: String) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { cfg ->
+            cfg.copy(parametricBands = cfg.parametricBands.filterNot { it.id == id })
+        }
+    }
+
+    fun moveDspStage(index: Int, delta: Int) = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig { cfg ->
+            val list = cfg.chainOrder.toMutableList()
+            val target = index + delta
+            if (index !in list.indices || target !in list.indices) return@updateActiveStudioConfig cfg
+            val item = list.removeAt(index)
+            list.add(target, item)
+            cfg.copy(chainOrder = list)
+        }
+    }
+
+    fun resetDspChainOrder() = viewModelScope.launch {
+        settingsRepo.updateActiveStudioConfig {
+            it.copy(chainOrder = com.atlas.music.dsp.StudioPresetConfig.DEFAULT_CHAIN_ORDER)
+        }
+    }
+
+    fun applySpectralSuggestion(suggestion: com.atlas.music.dsp.SpectralSuggestion) = viewModelScope.launch {
+        if (suggestion.suggestedBands.isEmpty()) return@launch
+        settingsRepo.updateActiveStudioConfig { cfg ->
+            val kept = cfg.parametricBands.filterNot { it.id.startsWith("spec_") }
+            cfg.copy(parametricBands = kept + suggestion.suggestedBands)
+        }
+        settingsRepo.setEqualizer(true)
+        val count = suggestion.suggestedBands.size
+        _state.value = _state.value.copy(
+            lastEvent = "Applied spectrum suggestion ($count ${if (count == 1) "band" else "bands"})",
+        )
+    }
+
+    fun setPerOutputProfiles(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setPerOutputProfilesEnabled(enabled)
+    }
+
+    fun saveStudioForCurrentOutput(deviceKey: String, displayName: String) = viewModelScope.launch {
+        settingsRepo.saveActiveStudioForOutput(deviceKey, displayName)
+        _state.value = _state.value.copy(lastEvent = "Saved studio profile for $displayName")
+    }
+
+    fun deleteOutputProfile(deviceKey: String) = viewModelScope.launch {
+        settingsRepo.deleteOutputProfile(deviceKey)
+    }
+
+    fun removeImportedHeadphone(id: String) = viewModelScope.launch {
+        settingsRepo.removeImportedHeadphone(id)
+    }
+
+    fun importStudioText(rawText: String, profileName: String): String {
+        val result = com.atlas.music.dsp.AutoEqParser.parseImport(rawText, profileName)
+        return when (result) {
+            is com.atlas.music.dsp.AutoEqParser.ImportResult.Headphone -> {
+                viewModelScope.launch {
+                    settingsRepo.addImportedHeadphone(result.profile)
+                    settingsRepo.setEqualizer(true)
+                }
+                _state.value = _state.value.copy(lastEvent = "Imported AutoEQ curve: ${result.profile.name}")
+                "Imported \"${result.profile.name}\" (${result.profile.bands.size} filters)."
+            }
+            is com.atlas.music.dsp.AutoEqParser.ImportResult.Studio -> {
+                viewModelScope.launch {
+                    settingsRepo.updateActiveStudioConfig { result.config }
+                    settingsRepo.setEqualizer(true)
+                }
+                _state.value = _state.value.copy(lastEvent = "Imported preset: ${result.config.profileName}")
+                "Loaded full Sound Studio setup \"${result.config.profileName}\"."
+            }
+            is com.atlas.music.dsp.AutoEqParser.ImportResult.Invalid -> result.reason
+        }
+    }
+
+    fun exportStudioJson(): String =
+        com.atlas.music.dsp.StudioConfigCodec.encodeConfig(_state.value.settings.activeStudioConfig)
+
+    fun exportEqualizerApo(): String =
+        com.atlas.music.dsp.AutoEqParser.exportToEqualizerApo(_state.value.settings.activeStudioConfig)
+
+    /** Reset every audio knob in the active slot: presets flat, crossfeed off, limiter default. */
     fun resetAudio() = viewModelScope.launch {
         settingsRepo.resetAudio()
         _state.value = _state.value.copy(lastEvent = "EQ: Flat")
@@ -293,10 +437,29 @@ class ToolsViewModel : ViewModel() {
             if (gainsMb.isEmpty()) {
                 settingsRepo.setEqualizer(false)
                 settingsRepo.setEqualizerBands(emptyList())
+                settingsRepo.updateActiveStudioConfig {
+                    it.copy(parametricBands = com.atlas.music.dsp.StudioPresetConfig.defaultParametricBands())
+                }
                 _state.value = _state.value.copy(lastEvent = "EQ: Flat")
             } else {
                 settingsRepo.setEqualizer(true)
                 settingsRepo.setEqualizerBands(gainsMb)
+                val freqs = listOf(60f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
+                val mapped = freqs.mapIndexed { idx, hz ->
+                    com.atlas.music.dsp.ParametricBand(
+                        id = "g_$idx",
+                        enabled = true,
+                        type = when (idx) {
+                            0 -> com.atlas.music.dsp.ParametricFilterType.LOW_SHELF
+                            freqs.lastIndex -> com.atlas.music.dsp.ParametricFilterType.HIGH_SHELF
+                            else -> com.atlas.music.dsp.ParametricFilterType.PEAK
+                        },
+                        frequencyHz = hz,
+                        gainDb = (gainsMb.getOrElse(idx) { 0 } / 100f).coerceIn(-12f, 12f),
+                        q = if (idx == 0 || idx == freqs.lastIndex) 0.71f else 1.41f,
+                    )
+                }
+                settingsRepo.updateActiveStudioConfig { it.copy(parametricBands = mapped) }
                 _state.value = _state.value.copy(lastEvent = "EQ: Custom")
             }
         }
@@ -336,17 +499,15 @@ class ToolsViewModel : ViewModel() {
         }
     }
 
-    // ---- EQ presets (band gains in mB, applied by service) ----
+    // ---- EQ presets (parametric curves, applied live to active Slot) ----
     fun applyEqPreset(name: String) {
-        val bands = com.atlas.music.util.EqCurves.gainsFor(name)
+        val bands = com.atlas.music.dsp.AudioStudioPresets.bandsFor(name)
+        val legacy = com.atlas.music.util.EqCurves.gainsFor(name)
         viewModelScope.launch {
-            if (bands.isEmpty()) {
-                // Flat = bypass the equalizer entirely, don't feed the chain zeroed gains.
-                settingsRepo.setEqualizer(false)
-                settingsRepo.setEqualizerBands(emptyList())
-            } else {
-                settingsRepo.setEqualizer(true)
-                settingsRepo.setEqualizerBands(bands)
+            settingsRepo.setEqualizer(name != "Flat")
+            settingsRepo.setEqualizerBands(legacy)
+            settingsRepo.updateActiveStudioConfig {
+                it.copy(profileName = name, parametricBands = bands)
             }
             _state.value = _state.value.copy(lastEvent = "EQ: $name")
         }

@@ -27,6 +27,7 @@ class PlayerViewModel : ViewModel() {
     fun skipNext() = connection.skipNext()
     fun skipPrevious() = connection.skipPrevious()
     fun seekTo(ms: Long) = connection.seekTo(ms)
+    fun seekRelative(deltaMs: Long) = connection.seekRelative(deltaMs)
     fun toggleShuffle() = connection.toggleShuffle()
     fun cycleRepeatMode() = connection.cycleRepeatMode()
     fun setPlaybackSpeed(speed: Float) {

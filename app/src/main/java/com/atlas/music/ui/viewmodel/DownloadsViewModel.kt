@@ -36,6 +36,12 @@ data class DownloadsUiState(
     val consentAccepted: Boolean = false,
     /** Watch URLs with a list= param: false = just this video, true = the whole playlist. */
     val playlistMode: Boolean = false,
+    val concurrency: Int = 3,
+    val createPlaylistOnEnqueue: Boolean = true,
+    val customPlaylistName: String = "",
+    val createDedicatedFolder: Boolean = true,
+    val customFolderName: String = "",
+    val rebuilding: Boolean = false,
     val enqueueMessage: String? = null,
 )
 
@@ -48,10 +54,16 @@ class DownloadsViewModel : ViewModel() {
 
     init {
         viewModelScope.launch {
-            val defaultFmt = runCatching { ServiceLocator.settings.settings.first().downloadFormat }.getOrDefault("opus")
-            if (defaultFmt in listOf("opus", "m4a", "best")) {
-                _state.value = _state.value.copy(format = defaultFmt)
+            ServiceLocator.settings.settings.collect { s ->
+                val defaultFmt = if (s.downloadFormat in listOf("opus", "m4a", "best")) s.downloadFormat else "opus"
+                _state.value = _state.value.copy(
+                    format = defaultFmt,
+                    consentAccepted = s.authorizedDownloadConfirmed,
+                    concurrency = s.downloadConcurrency.coerceIn(1, 4),
+                )
             }
+        }
+        viewModelScope.launch {
             withContext(Dispatchers.IO) { runCatching { manager.recoverInterrupted() } }
         }
         viewModelScope.launch {
@@ -105,8 +117,39 @@ class DownloadsViewModel : ViewModel() {
     }
 
     fun setFormat(format: String) { _state.value = _state.value.copy(format = format) }
-    fun setConsentAccepted(accepted: Boolean) { _state.value = _state.value.copy(consentAccepted = accepted) }
+    fun setConcurrency(concurrency: Int) {
+        val clamped = concurrency.coerceIn(1, 4)
+        _state.value = _state.value.copy(concurrency = clamped)
+        viewModelScope.launch { ServiceLocator.settings.setDownloadConcurrency(clamped) }
+    }
+    fun setConsentAccepted(accepted: Boolean) {
+        _state.value = _state.value.copy(consentAccepted = accepted)
+        viewModelScope.launch { ServiceLocator.settings.setAuthorizedDownloadConfirmed(accepted) }
+    }
     fun setPlaylistMode(enabled: Boolean) { _state.value = _state.value.copy(playlistMode = enabled) }
+    fun setCreatePlaylistOnEnqueue(enabled: Boolean) { _state.value = _state.value.copy(createPlaylistOnEnqueue = enabled) }
+    fun setCustomPlaylistName(name: String) { _state.value = _state.value.copy(customPlaylistName = name.take(80)) }
+    fun setCreateDedicatedFolder(enabled: Boolean) { _state.value = _state.value.copy(createDedicatedFolder = enabled) }
+    fun setCustomFolderName(name: String) { _state.value = _state.value.copy(customFolderName = name.take(60)) }
+
+    fun rebuildFromInput(playlistName: String, rawInput: String, confirmAuthorized: Boolean, createFolder: Boolean = true) {
+        viewModelScope.launch {
+            if (confirmAuthorized) {
+                ServiceLocator.settings.setAuthorizedDownloadConfirmed(true)
+            }
+            _state.value = _state.value.copy(rebuilding = true, enqueueMessage = null, previewError = null)
+            val fmt = _state.value.format
+            val msg = withContext(Dispatchers.IO) {
+                manager.rebuildFromRawInput(
+                    playlistName = playlistName,
+                    rawInput = rawInput,
+                    format = fmt,
+                    createDedicatedFolder = createFolder,
+                )
+            }
+            _state.value = _state.value.copy(rebuilding = false, enqueueMessage = msg)
+        }
+    }
 
     fun fetchPreview() {
         val url = _state.value.url.trim()
@@ -114,11 +157,17 @@ class DownloadsViewModel : ViewModel() {
         _state.value = _state.value.copy(previewLoading = true, previewError = null, preview = null)
         viewModelScope.launch {
             val preview = withContext(Dispatchers.IO) { manager.preview(url) }
+            val suggestedTitle = if (preview.ok) preview.playlistTitle.ifBlank { preview.title } else ""
+            val suggestedFolder = com.atlas.music.util.NetworkSecurity.sanitizeFolderSegment(suggestedTitle).orEmpty()
             _state.value = _state.value.copy(
                 previewLoading = false,
                 preview = if (preview.ok) preview else null,
                 previewError = preview.error,
                 playlistMode = preview.ok && preview.isPlaylist,
+                createPlaylistOnEnqueue = true,
+                customPlaylistName = suggestedTitle.take(80),
+                createDedicatedFolder = true,
+                customFolderName = suggestedFolder,
                 enqueueMessage = null,
             )
         }
@@ -135,18 +184,28 @@ class DownloadsViewModel : ViewModel() {
         viewModelScope.launch {
             if (wholePlaylist) {
                 runCatching {
-                    manager.enqueuePlaylist(s.url, s.format)
+                    manager.enqueuePlaylist(
+                        url = s.url,
+                        format = s.format,
+                        createAtlasPlaylist = s.createPlaylistOnEnqueue,
+                        playlistNameOverride = s.customPlaylistName.takeIf { it.isNotBlank() },
+                        createDedicatedFolder = s.createDedicatedFolder,
+                        folderNameOverride = s.customFolderName.takeIf { it.isNotBlank() },
+                    )
                 }.onSuccess { result ->
                     val queued = result.enqueued
                     val extras = buildList {
                         if (result.duplicates > 0) add("${result.duplicates} already in your downloads")
                         if (result.failed > 0) add("${result.failed} couldn't be read")
                     }.joinToString(", ").let { if (it.isNotBlank()) " ($it)" else "" }
+                    val destHint = buildString {
+                        if (s.createPlaylistOnEnqueue && result.playlistName.isNotBlank()) append(" into playlist “${result.playlistName}”")
+                        if (!result.folderName.isNullOrBlank()) append(" (folder: ${result.folderName})")
+                    }
                     _state.value = _state.value.copy(
                         url = "",
                         preview = null,
-                        consentAccepted = false,
-                        enqueueMessage = if (queued > 0) "Queued $queued video${if (queued == 1) "" else "s"} from the playlist$extras."
+                        enqueueMessage = if (queued > 0) "Queued $queued track${if (queued == 1) "" else "s"}$destHint$extras."
                         else "Nothing new to queue$extras.",
                     )
                 }.onFailure { e ->
@@ -156,7 +215,11 @@ class DownloadsViewModel : ViewModel() {
                 runCatching {
                     manager.enqueue(s.url, preview.title, preview.uploader, preview.thumbnailUrl, s.format)
                 }.onSuccess {
-                    _state.value = _state.value.copy(url = "", preview = null, consentAccepted = false, enqueueMessage = null)
+                    _state.value = _state.value.copy(
+                        url = "",
+                        preview = null,
+                        enqueueMessage = "Queued “${preview.title.take(60)}”.",
+                    )
                 }.onFailure { e ->
                     _state.value = _state.value.copy(previewError = e.message ?: "Couldn't start the download.")
                 }

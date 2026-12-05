@@ -20,6 +20,16 @@ enum class ArtworkStyle(val label: String) {
     COMPACT("Compact rows"),
 }
 
+enum class CoverDisplayMode(val label: String) {
+    REAL("Real covers"),
+    PLACEHOLDER("Generated art");
+
+    companion object {
+        fun fromKey(key: String?): CoverDisplayMode =
+            entries.firstOrNull { it.name == key } ?: REAL
+    }
+}
+
 enum class ThemeMode(val label: String) {
     SYSTEM("System"),
     DARK("Dark"),
@@ -33,7 +43,8 @@ enum class ThemeMode(val label: String) {
     KANAGAWA("Kanagawa"),
     ROSE_PINE("Rosé Pine"),
     EVERFOREST("Everforest"),
-    OXOCARBON("Oxocarbon");
+    OXOCARBON("Oxocarbon"),
+    CUSTOM("Custom");
 
     companion object {
         fun fromKey(key: String?): ThemeMode = entries.firstOrNull { it.name == key } ?: DARK

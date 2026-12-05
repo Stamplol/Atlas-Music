@@ -3,8 +3,11 @@ package com.atlas.music.ui.screens
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -14,15 +17,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -57,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -64,6 +72,7 @@ import com.atlas.music.BuildConfig
 import kotlinx.coroutines.launch
 import com.atlas.music.ui.viewmodel.SettingsViewModel
 import com.atlas.music.util.ArtworkStyle
+import com.atlas.music.util.CoverDisplayMode
 import com.atlas.music.util.SortOption
 import com.atlas.music.util.ThemeMode
 
@@ -74,6 +83,8 @@ fun SettingsScreen(
     lastScanMs: Long,
     onOpenDuplicates: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenThemeMaker: () -> Unit = {},
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsState()
@@ -120,6 +131,16 @@ fun SettingsScreen(
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Settings", fontWeight = FontWeight.ExtraBold) },
+            navigationIcon = {
+                if (onBack != null) {
+                    com.atlas.music.ui.components.AtlasIconButton(text = "Back", onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                        )
+                    }
+                }
+            },
             modifier = Modifier.statusBarsPadding(),
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
         )
@@ -129,37 +150,83 @@ fun SettingsScreen(
         ) {
         item { SettingsGroup("Appearance") }
         item {
-            SettingsRow("Theme", "Atlas signature dark & light, plus curated presets") {
+            SettingsRow("Theme", "Atlas signature dark & light, presets, or custom") {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.padding(bottom = 6.dp),
                 ) {
-                    listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT).forEach { mode ->
-                        FilterChip(selected = settings.themeMode == mode, onClick = { viewModel.setTheme(mode) }, label = { Text(mode.label, maxLines = 1) })
+                    listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT, ThemeMode.CUSTOM).forEach { mode ->
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = {
+                                if (mode == ThemeMode.CUSTOM) {
+                                    viewModel.setTheme(mode)
+                                } else {
+                                    viewModel.setTheme(mode)
+                                }
+                            },
+                            label = { Text(mode.label, maxLines = 1) },
+                        )
                     }
                 }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    ThemeMode.entries.filter { it !in listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT) }.forEach { mode ->
+                    ThemeMode.entries.filter {
+                        it !in listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT, ThemeMode.CUSTOM)
+                    }.forEach { mode ->
                         FilterChip(selected = settings.themeMode == mode, onClick = { viewModel.setTheme(mode) }, label = { Text(mode.label, maxLines = 1) })
                     }
                 }
             }
         }
         item {
-            val presetActive = settings.themeMode in listOf(
-                com.atlas.music.util.ThemeMode.MOCHA, com.atlas.music.util.ThemeMode.LATTE,
-                com.atlas.music.util.ThemeMode.GRUVBOX, com.atlas.music.util.ThemeMode.TOKYO_NIGHT,
-                com.atlas.music.util.ThemeMode.NORD, com.atlas.music.util.ThemeMode.DRACULA,
-                com.atlas.music.util.ThemeMode.KANAGAWA, com.atlas.music.util.ThemeMode.ROSE_PINE,
-                com.atlas.music.util.ThemeMode.EVERFOREST, com.atlas.music.util.ThemeMode.OXOCARBON,
+            ListItem(
+                leadingContent = {
+                    Icon(Icons.Filled.Palette, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                },
+                headlineContent = { Text("Theme Maker") },
+                supportingContent = {
+                    Text(
+                        "Build & save custom palettes (active: ${settings.customTheme.name})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                trailingContent = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val outline = MaterialTheme.colorScheme.outlineVariant
+                        listOf(
+                            settings.customTheme.backgroundArgb,
+                            settings.customTheme.surfaceArgb,
+                            settings.customTheme.accentArgb,
+                        ).forEach { argb ->
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(androidx.compose.ui.graphics.Color(argb))
+                                    .border(1.dp, outline, CircleShape),
+                            )
+                        }
+                        Icon(Icons.Filled.ChevronRight, contentDescription = "Open Theme Maker", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.background),
+                modifier = Modifier.clickable(onClick = onOpenThemeMaker),
             )
+            HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        item {
+            val presetActive = settings.themeMode !in listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT)
             SwitchRow(
                 title = "Dynamic color",
-                subtitle = if (presetActive) "Not used with presets — pick System/Dark/Light to use it" else "Match the system wallpaper palette (Android 13+)",
+                subtitle = if (presetActive) "Not used with presets or custom theme — pick System/Dark/Light" else "Match the system wallpaper palette (Android 13+)",
                 checked = settings.dynamicColor,
                 onCheckedChange = viewModel::setDynamicColor,
                 enabled = !presetActive,
@@ -175,6 +242,49 @@ fun SettingsScreen(
                             shape = SegmentedButtonDefaults.itemShape(index = style.ordinal, count = ArtworkStyle.entries.size),
                         ) { Text(if (style == ArtworkStyle.LARGE) "Large" else "Compact", maxLines = 1) }
                     }
+                }
+            }
+        }
+        item {
+            SettingsRow("Cover art", "Switch between real album covers and procedural sleeve art") {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+                    CoverDisplayMode.entries.forEach { mode ->
+                        SegmentedButton(
+                            selected = settings.coverDisplayMode == mode,
+                            onClick = { viewModel.setCoverDisplayMode(mode) },
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = mode.ordinal,
+                                count = CoverDisplayMode.entries.size,
+                            ),
+                        ) {
+                            Text(if (mode == CoverDisplayMode.REAL) "Real covers" else "Generated", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            SwitchRow(
+                title = "Fetch missing album covers",
+                subtitle = "Looks up real album & single art when audio files don't embed one; cached on device",
+                checked = settings.fetchOnlineArtwork,
+                onCheckedChange = viewModel::setFetchOnlineArtwork,
+            )
+        }
+        item {
+            var cacheClearedHint by remember { mutableStateOf(false) }
+            SettingsRow(
+                title = "Cover cache",
+                subtitle = if (cacheClearedHint) "Cleared cached covers — re-resolving on demand" else "Re-extract embedded art and re-fetch album covers",
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        viewModel.clearCoverCache()
+                        cacheClearedHint = true
+                    },
+                    modifier = Modifier.padding(bottom = 12.dp),
+                ) {
+                    Text(if (cacheClearedHint) "Cache refreshed" else "Refresh cover cache")
                 }
             }
         }
@@ -413,6 +523,22 @@ fun SettingsScreen(
                             selected = settings.downloadFormat == value,
                             onClick = { viewModel.setDownloadFormat(value) },
                             label = { Text(label) },
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            SettingsRow("Parallel downloads", "Concurrent downloads when grabbing playlists") {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(bottom = 12.dp),
+                ) {
+                    listOf(1, 2, 3, 4).forEach { count ->
+                        FilterChip(
+                            selected = settings.downloadConcurrency == count,
+                            onClick = { viewModel.setDownloadConcurrency(count) },
+                            label = { Text("${count}×", maxLines = 1) },
                         )
                     }
                 }

@@ -41,8 +41,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.atlas.music.util.AudioDspMath
-import com.atlas.music.util.EqCurves
+import com.atlas.music.dsp.AudioStudioPresets
+import com.atlas.music.dsp.ParametricEqMath
 import com.atlas.music.util.HeadphoneProfiles
 
 /** Which page of the tools hub is open. */
@@ -83,25 +83,22 @@ fun ToolsHub(
 
 @Composable
 private fun AudioStudioTile(state: com.atlas.music.ui.viewmodel.ToolsUiState, onClick: () -> Unit) {
-    val hp = HeadphoneProfiles.byId(state.settings.headphoneProfileId)
-    val activePreset = EqCurves.matchingPresetName(state.equalizerBands)
-    val curve = AudioDspMath.computeEffectiveCurve(
-        profileId = state.settings.headphoneProfileId,
-        userBandsMb = state.equalizerBands,
-        preampDb = state.settings.preampDb,
-        soundCheckWarmth = state.settings.soundCheckWarmth,
-        soundCheckPunch = state.settings.soundCheckPunch,
-        autoHeadroom = state.settings.autoHeadroomEnabled,
-    )
+    val cfg = state.settings.activeStudioConfig
+    val hp = HeadphoneProfiles.byId(cfg.headphoneProfileId)
+    val activeHpName = cfg.customHeadphone?.name ?: hp?.model
+    val activePreset = AudioStudioPresets.matchingName(cfg.parametricBands)
+    val evaluated = ParametricEqMath.evaluateCurve(cfg)
     val headline = when {
         !state.settings.equalizerEnabled -> "Bypassed"
-        hp != null -> hp.model
+        activeHpName != null -> activeHpName
         else -> activePreset
     }
     val subline = buildList {
-        if (hp != null) add(hp.brand)
-        add(if (activePreset == "Flat" && hp == null) "AutoEq · Sound Check · Stage" else activePreset)
-        if (state.settings.virtualizerStrength > 0) add("Stage ${state.settings.virtualizerStrength}%")
+        add("Slot ${state.settings.studioActiveSlot.name}")
+        if (cfg.customHeadphone != null) add("Imported AutoEQ") else hp?.let { add(it.brand) }
+        add("${cfg.parametricBands.size} bands")
+        if (cfg.crossfeedEnabled) add("Crossfeed")
+        if (cfg.virtualizerStrength > 0) add("Stage ${cfg.virtualizerStrength}%")
     }.joinToString(" · ")
     val accent = MaterialTheme.colorScheme.primary
     Card(
@@ -122,19 +119,22 @@ private fun AudioStudioTile(state: com.atlas.music.ui.viewmodel.ToolsUiState, on
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            // Live combined 10-band response sparkbars
+            // Live sampled response sparkbars from active parametric evaluation
             Canvas(modifier = Modifier.size(width = 108.dp, height = 56.dp)) {
-                val bandsDb = curve.totalBandsDb10
-                val flat = !state.settings.equalizerEnabled || bandsDb.all { kotlin.math.abs(it) < 0.1f }
-                val n = bandsDb.size
+                val samples = (0 until 12).map { i ->
+                    val idx = ((i.toFloat() / 11f) * (evaluated.totalDb.size - 1)).toInt().coerceIn(0, evaluated.totalDb.lastIndex)
+                    evaluated.totalDb.getOrElse(idx) { 0f }
+                }
+                val flat = !state.settings.equalizerEnabled || samples.all { kotlin.math.abs(it) < 0.1f }
+                val n = samples.size
                 val slot = size.width / n
                 val bw = slot * 0.6f
                 val mid = size.height / 2f
                 if (flat) {
                     drawLine(accent.copy(alpha = 0.6f), Offset(0f, mid), Offset(size.width, mid), strokeWidth = 2.dp.toPx())
                 } else {
-                    bandsDb.forEachIndexed { i, db ->
-                        val h = (kotlin.math.abs(db) / 9f).coerceAtMost(1f) * (mid - 1f)
+                    samples.forEachIndexed { i, db ->
+                        val h = (kotlin.math.abs(db) / 10f).coerceAtMost(1f) * (mid - 1f)
                         val x = i * slot + (slot - bw) / 2f
                         val top = if (db >= 0f) mid - h else mid
                         drawRoundRect(accent, Offset(x, top), androidx.compose.ui.geometry.Size(bw, h.coerceAtLeast(2f)), CornerRadius(bw / 2f))

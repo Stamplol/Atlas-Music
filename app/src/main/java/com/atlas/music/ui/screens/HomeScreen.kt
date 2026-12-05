@@ -129,7 +129,13 @@ fun HomeScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 120.dp, top = 8.dp),
         ) {
-            item { HomeHeader(state = state, onRescan = onRescan, onSecretLogoUnlocked = onTriggerSecretIpod) }
+            item {
+                HomeHeader(
+                    state = state,
+                    onRescan = onRescan,
+                    onSecretLogoUnlocked = onTriggerSecretIpod,
+                )
+            }
 
             if (state.trackCount == 0 && !state.scanning) {
                 item {

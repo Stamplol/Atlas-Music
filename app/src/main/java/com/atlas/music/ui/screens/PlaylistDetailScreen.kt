@@ -69,7 +69,7 @@ fun PlaylistDetailScreen(
             title = {
                 Column {
                     Text(playlist?.name ?: "Playlist", fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${state.tracks.size} tracks  ·  ${Format.totalDuration(totalMs)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${state.tracks.size} ${if (state.tracks.size == 1) "track" else "tracks"}  ·  ${Format.totalDuration(totalMs)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             navigationIcon = {

@@ -12,9 +12,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class LibraryUiState(
     val tracks: List<TrackEntity> = emptyList(),
@@ -26,11 +28,15 @@ data class LibraryUiState(
     val sort: SortOption = SortOption.TITLE,
     val scanning: Boolean = false,
     val scanMessage: String? = null,
+    val authorizedDownloadConfirmed: Boolean = false,
+    val rebuildingPlaylist: Boolean = false,
+    val playlistImportMessage: String? = null,
 )
 
 class LibraryViewModel : ViewModel() {
     private val repo = ServiceLocator.musicRepository
     private val playlists = ServiceLocator.playlistRepository
+    private val downloadManager = ServiceLocator.downloadManager
 
     private val _sort = MutableStateFlow(SortOption.TITLE)
     val sort: StateFlow<SortOption> = _sort.asStateFlow()
@@ -73,6 +79,11 @@ class LibraryViewModel : ViewModel() {
         viewModelScope.launch {
             playlistList.collect { _state.value = _state.value.copy(playlists = it) }
         }
+        viewModelScope.launch {
+            ServiceLocator.settings.settings.collect { s ->
+                _state.value = _state.value.copy(authorizedDownloadConfirmed = s.authorizedDownloadConfirmed)
+            }
+        }
     }
 
     fun setSort(option: SortOption) { _sort.value = option }
@@ -87,6 +98,24 @@ class LibraryViewModel : ViewModel() {
             runCatching { playlists.create(name) }
                 .onSuccess { onCreated(it) }
         }
+    }
+
+    fun rebuildPlaylist(name: String, rawInput: String, confirmAuthorized: Boolean, createFolder: Boolean = true) {
+        viewModelScope.launch {
+            if (confirmAuthorized) {
+                ServiceLocator.settings.setAuthorizedDownloadConfirmed(true)
+            }
+            _state.value = _state.value.copy(rebuildingPlaylist = true, playlistImportMessage = null)
+            val format = runCatching { ServiceLocator.settings.settings.first().downloadFormat }.getOrDefault("opus")
+            val msg = withContext(Dispatchers.IO) {
+                downloadManager.rebuildFromRawInput(name, rawInput, format, createDedicatedFolder = createFolder)
+            }
+            _state.value = _state.value.copy(rebuildingPlaylist = false, playlistImportMessage = msg)
+        }
+    }
+
+    fun dismissImportMessage() {
+        _state.value = _state.value.copy(playlistImportMessage = null)
     }
 
     fun deletePlaylist(id: Long) { viewModelScope.launch { playlists.delete(id) } }

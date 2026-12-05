@@ -106,9 +106,16 @@ class MainActivity : ComponentActivity() {
     private fun handleExternalIntent(intent: Intent?) {
         val data = intent?.data
         if (intent?.action == Intent.ACTION_VIEW && data != null) {
-            val uri = data
-            val title = uri.lastPathSegment?.substringBeforeLast('.') ?: "Unknown track"
-            ServiceLocator.playbackConnection.playExternalUri(uri, title)
+            val scheme = data.scheme?.lowercase()
+            val authority = data.authority?.lowercase().orEmpty()
+            // Never accept http(s)/file/raw paths or URIs targeting this app's own authority.
+            val safeScheme = scheme == "content" || scheme == "android.resource"
+            val ownAuthority = authority == packageName.lowercase() || authority.startsWith("${packageName.lowercase()}.")
+            if (safeScheme && !ownAuthority) {
+                val rawName = data.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Audio track"
+                val title = rawName.trim().replace(Regex("[\\r\\n\\t]+"), " ").take(120).ifBlank { "Audio track" }
+                ServiceLocator.playbackConnection.playExternalUri(data, title)
+            }
             // Consume so rotation doesn't replay the track.
             intent.action = null
         }

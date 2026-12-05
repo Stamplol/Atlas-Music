@@ -3,28 +3,35 @@
 package com.atlas.music.playback
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
-import android.media.audiofx.BassBoost
-import android.media.audiofx.DynamicsProcessing
-import android.media.audiofx.Equalizer
-import android.media.audiofx.LoudnessEnhancer
-import android.media.audiofx.Virtualizer
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Bundle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
-import androidx.media3.exoplayer.ExoPlayer
 import com.atlas.music.MainActivity
 import com.atlas.music.R
 import com.atlas.music.data.db.TrackEntity
 import com.atlas.music.di.ServiceLocator
+import com.atlas.music.dsp.AtlasDspAudioProcessor
+import com.atlas.music.dsp.OutputProfileKeys
+import com.atlas.music.dsp.OutputRouteIdentity
+import com.atlas.music.util.AudioOutput
+import com.atlas.music.util.OutputKind
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -48,10 +55,14 @@ class AtlasPlaybackService : MediaLibraryService() {
 
         @Volatile private var lastMediaItemId: String? = null
     companion object {
-        /** Exposed so the UI can honestly say when the device has no EQ support. */
-        val EffectsStatus = kotlinx.coroutines.flow.MutableStateFlow<Boolean?>(null)
-        /** True when 10-band DynamicsProcessing (AutoEq + Preamp + Limiter + Balance) attached cleanly. */
-        val DynamicsStatus = kotlinx.coroutines.flow.MutableStateFlow<Boolean>(false)
+        /** Exposed so the UI knows whether PCM/DSP effects are live. */
+        val EffectsStatus = kotlinx.coroutines.flow.MutableStateFlow<Boolean?>(true)
+        /** True when full Parametric EQ / AutoEQ / Crossfeed / True-Peak DSP engine is active in ExoPlayer. */
+        val DynamicsStatus = kotlinx.coroutines.flow.MutableStateFlow<Boolean>(true)
+        /** Live active output route identity for per-device Sound Studio profiles. */
+        val ActiveOutput = kotlinx.coroutines.flow.MutableStateFlow(
+            OutputRouteIdentity("speaker", "Phone speaker", OutputKind.SPEAKER)
+        )
 
         const val ACTION_SET_OUTPUT_DEVICE = "com.atlas.music.SET_OUTPUT_DEVICE"
         const val ACTION_SET_FOCUS_VOLUME = "com.atlas.music.SET_FOCUS_VOLUME"
@@ -74,11 +85,10 @@ class AtlasPlaybackService : MediaLibraryService() {
     private var player: ExoPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private var equalizer: Equalizer? = null
-    private var bassBoost: BassBoost? = null
-    private var loudness: LoudnessEnhancer? = null
-    private var virtualizer: Virtualizer? = null
-    private var dynamicsProcessing: DynamicsProcessing? = null
+    private val dspAudioProcessor = AtlasDspAudioProcessor()
+    private var deviceCallback: AudioDeviceCallback? = null
+    private var lastAppliedOutputKey: String? = null
+    private var preferredDeviceId: Int? = null
 
     @Volatile var audioEffectsAvailable: Boolean = true
         private set
@@ -92,11 +102,25 @@ class AtlasPlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        // Deterministic audio session: effects attach to this player only, never the global mix.
-        val audioManager = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+        // Deterministic audio session + in-process ExoPlayer PCM DSP chain (Parametric EQ,
+        // AutoEQ, Crossfeed, M/S Soundstage, LUFS Loudness, True-Peak Limiter, Live FFT).
+        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         val generatedId = runCatching { audioManager.generateAudioSessionId() }.getOrDefault(0)
         val audioSessionId = if (generatedId != 0) generatedId else 0
-        val sessionPlayer = ExoPlayer.Builder(this)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(dspAudioProcessor))
+                    .build()
+            }
+        }
+        val sessionPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -109,6 +133,7 @@ class AtlasPlaybackService : MediaLibraryService() {
         if (audioSessionId != 0) {
             runCatching { sessionPlayer.setAudioSessionId(audioSessionId) }
         }
+        registerOutputDeviceWatcher(audioManager)
         // If we couldn't generate one, effects will attach to whatever the player picks.
 
         sessionPlayer.addListener(object : Player.Listener {
@@ -181,11 +206,11 @@ class AtlasPlaybackService : MediaLibraryService() {
             .setBitmapLoader(AtlasBitmapLoader(this))
             .setSessionActivity(sessionActivity())
             .build()
-        attachAudioEffects(sessionPlayer, audioSessionId)
+        attachAudioEffects()
         settingsJob = scope.launch {
             ServiceLocator.settings.settings.collect { latestSettings = it }
         }
-        scope.launch { applyAudioSettings(sessionPlayer) }
+        scope.launch { applyAudioSettings() }
         startCrossfadeWatcher(sessionPlayer)
         scope.launch { restoreSavedQueue(sessionPlayer) }
     }
@@ -206,10 +231,10 @@ class AtlasPlaybackService : MediaLibraryService() {
         runCatching { kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) { kotlinx.coroutines.withTimeout(750) { saveQueueState() } } }
         settingsJob?.cancel()
         crossfadeJob?.cancel()
-        equalizer?.release(); bassBoost?.release(); loudness?.release()
-        virtualizer?.release(); dynamicsProcessing?.release()
-        equalizer = null; bassBoost = null; loudness = null
-        virtualizer = null; dynamicsProcessing = null
+        deviceCallback?.let { cb ->
+            runCatching { (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(cb) }
+        }
+        deviceCallback = null
         mediaLibrarySession?.run {
             player.release()
             release()
@@ -325,13 +350,22 @@ class AtlasPlaybackService : MediaLibraryService() {
             command: SessionCommand,
             args: Bundle,
         ): ListenableFuture<SessionResult> {
+            val callerIsOwnApp = controllerInfo.packageName == packageName
             if (command.customAction == ACTION_SET_OUTPUT_DEVICE) {
+                if (!callerIsOwnApp) {
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED))
+                }
                 val deviceId = args.getInt(EXTRA_DEVICE_ID, NULL_DEVICE)
-                val device = if (deviceId == NULL_DEVICE) null else findOutputDeviceById(deviceId)
+                preferredDeviceId = if (deviceId == NULL_DEVICE) null else deviceId
+                val device = preferredDeviceId?.let(::findOutputDeviceById)
                 player?.setPreferredAudioDevice(device)
+                scope.launch { refreshActiveOutputAndProfile() }
                 return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             }
             if (command.customAction == ACTION_SET_FOCUS_VOLUME) {
+                if (!callerIsOwnApp) {
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED))
+                }
                 focusVolume = args.getFloat(EXTRA_FOCUS_VOLUME, 1f).coerceIn(0f, 1f)
                 player?.volume = effectiveVolume()
                 return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
@@ -434,166 +468,55 @@ class AtlasPlaybackService : MediaLibraryService() {
 
     private fun effectiveVolume(): Float = focusVolume.coerceIn(0f, 1f)
 
-    // ---------- Equalizer / DynamicsProcessing / Virtualizer / Bass / Loudness ----------
+    // ---------- In-process PCM DSP Engine & Per-Output Route Profiles ----------
 
-    private val isoBandCutoffsHz = floatArrayOf(
-        44f, 88f, 177f, 355f, 710f, 1420f, 2840f, 5680f, 11360f, 22000f,
-    )
-
-    private fun attachAudioEffects(exoPlayer: ExoPlayer, audioSessionId: Int) {
-        val effectiveId = if (audioSessionId != 0) audioSessionId else exoPlayer.audioSessionId
-        var attachedAny = false
-
-        // Prefer 10-band DynamicsProcessing (AutoEq, preamp headroom, L/R balance, peak limiter).
-        runCatching {
-            val cfg = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,
-                false, 0,
-                false, 0,
-                true, com.atlas.music.util.AudioDspMath.BAND_COUNT,
-                true,
-            ).build()
-            DynamicsProcessing(0, effectiveId, cfg).apply {
-                enabled = false
-                for (i in 0 until com.atlas.music.util.AudioDspMath.BAND_COUNT) {
-                    setPostEqBandAllChannelsTo(i, DynamicsProcessing.EqBand(true, isoBandCutoffsHz[i], 0f))
-                }
-                setLimiterAllChannelsTo(
-                    DynamicsProcessing.Limiter(true, true, 0, 2.0f, 60.0f, 10.0f, -0.5f, 0f)
-                )
+    private fun registerOutputDeviceWatcher(audioManager: AudioManager) {
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                scope.launch { refreshActiveOutputAndProfile() }
             }
-        }.onSuccess {
-            dynamicsProcessing = it
-            DynamicsStatus.value = true
-            attachedAny = true
-        }.onFailure { e ->
-            android.util.Log.w("AtlasAudio", "DynamicsProcessing unavailable, falling back to Equalizer: ${e.message}")
-            DynamicsStatus.value = false
-        }
 
-        // Legacy Equalizer as fallback (when DynamicsProcessing isn't attached).
-        if (dynamicsProcessing == null) {
-            runCatching {
-                Equalizer(0, effectiveId).apply { enabled = false }
-            }.onSuccess {
-                equalizer = it
-                attachedAny = true
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                scope.launch { refreshActiveOutputAndProfile() }
             }
         }
-
-        runCatching { BassBoost(0, effectiveId).apply { enabled = false } }
-            .onSuccess { bassBoost = it; attachedAny = true }
-        runCatching { LoudnessEnhancer(effectiveId).apply { enabled = false } }
-            .onSuccess { loudness = it; attachedAny = true }
-        runCatching { Virtualizer(0, effectiveId).apply { enabled = false } }
-            .onSuccess { virtualizer = it }
-
-        audioEffectsAvailable = attachedAny
-        EffectsStatus.value = attachedAny
+        deviceCallback = cb
+        runCatching { audioManager.registerAudioDeviceCallback(cb, null) }
+        scope.launch { refreshActiveOutputAndProfile() }
     }
 
-    private suspend fun applyAudioSettings(exoPlayer: ExoPlayer) {
-        combine(
-            ServiceLocator.settings.settings,
-            ServiceLocator.settings.equalizerBands,
-        ) { settings, gains -> settings to gains }.collect { (settings, gains) ->
-            val masterActive = settings.equalizerEnabled
-            val effectiveCurve = com.atlas.music.util.AudioDspMath.computeEffectiveCurve(
-                profileId = settings.headphoneProfileId,
-                userBandsMb = gains,
-                preampDb = settings.preampDb,
-                soundCheckWarmth = settings.soundCheckWarmth,
-                soundCheckPunch = settings.soundCheckPunch,
-                autoHeadroom = settings.autoHeadroomEnabled,
+    private suspend fun refreshActiveOutputAndProfile() {
+        val outputs = AudioOutput.listOutputs(this)
+        val picked = preferredDeviceId?.let { id -> outputs.firstOrNull { it.id == id } }
+            ?: outputs.firstOrNull { it.kind != OutputKind.SPEAKER && it.kind != OutputKind.EARPIECE }
+            ?: outputs.firstOrNull()
+        val route = OutputProfileKeys.forDevice(picked)
+        ActiveOutput.value = route
+        if (lastAppliedOutputKey != route.key) {
+            val prevKey = lastAppliedOutputKey
+            lastAppliedOutputKey = route.key
+            val st = ServiceLocator.settings.settings.first()
+            if (st.perOutputProfilesEnabled && (prevKey != null || st.deviceProfiles.containsKey(route.key))) {
+                ServiceLocator.settings.applySavedOutputProfileIfPresent(route.key)
+            }
+        }
+    }
+
+    private fun attachAudioEffects() {
+        // Real-time 32-bit/Double PCM DSP runs inside ExoPlayer's AudioProcessor on all devices.
+        DynamicsStatus.value = true
+        EffectsStatus.value = true
+        audioEffectsAvailable = true
+    }
+
+    private suspend fun applyAudioSettings() {
+        ServiceLocator.settings.settings.collect { settings ->
+            dspAudioProcessor.updateSettings(
+                masterEnabled = settings.equalizerEnabled,
+                config = settings.activeStudioConfig,
             )
-            val (leftDb, rightDb) = com.atlas.music.util.AudioDspMath.channelGainsDb(
-                effectivePreampDb = effectiveCurve.effectivePreampDb,
-                balance = settings.channelBalance,
-            )
-
-            dynamicsProcessing?.let { dp ->
-                runCatching {
-                    val needDp = masterActive || kotlin.math.abs(settings.channelBalance) > 0.01f || kotlin.math.abs(settings.preampDb) > 0.1f
-                    dp.enabled = needDp
-                    if (needDp) {
-                        dp.setInputGainbyChannel(0, leftDb)
-                        dp.setInputGainbyChannel(1, rightDb)
-                        val gains10 = if (masterActive) effectiveCurve.totalBandsDb10 else List(10) { 0f }
-                        for (i in 0 until com.atlas.music.util.AudioDspMath.BAND_COUNT) {
-                            dp.setPostEqBandAllChannelsTo(
-                                i,
-                                DynamicsProcessing.EqBand(true, isoBandCutoffsHz[i], gains10[i]),
-                            )
-                        }
-                        dp.setLimiterAllChannelsTo(
-                            DynamicsProcessing.Limiter(
-                                true,
-                                settings.limiterEnabled,
-                                0,
-                                2.0f,
-                                60.0f,
-                                10.0f,
-                                -0.5f,
-                                0f,
-                            )
-                        )
-                    }
-                }.onFailure { android.util.Log.w("AtlasAudio", "dp update failed: ${it.message}") }
-            }
-
-            equalizer?.let { eq ->
-                runCatching {
-                    if (masterActive) {
-                        eq.enabled = true
-                        val range = eq.bandLevelRange
-                        val minMb = range[0].toInt()
-                        val maxMb = range[1].toInt()
-                        val bands = eq.numberOfBands.toInt()
-                        val mapped = com.atlas.music.util.AudioDspMath.resample10BandDbToLegacyMb(
-                            effectiveCurve.totalBandsDb10, bands, minMb, maxMb,
-                        )
-                        for (i in 0 until bands) {
-                            eq.setBandLevel(i.toShort(), mapped[i].toShort())
-                        }
-                    } else {
-                        eq.enabled = false
-                    }
-                }
-            }
-
-            bassBoost?.let { bb ->
-                runCatching {
-                    if (masterActive && settings.bassBoostEnabled && bb.strengthSupported) {
-                        bb.enabled = true
-                        bb.setStrength((settings.bassBoostStrength * 10).coerceIn(0, 1000).toShort())
-                    } else {
-                        bb.enabled = false
-                    }
-                }
-            }
-
-            virtualizer?.let { virt ->
-                runCatching {
-                    if (masterActive && settings.virtualizerStrength > 0 && virt.strengthSupported) {
-                        virt.enabled = true
-                        virt.setStrength((settings.virtualizerStrength * 10).coerceIn(0, 1000).toShort())
-                    } else {
-                        virt.enabled = false
-                    }
-                }
-            }
-
-            loudness?.let { le ->
-                runCatching {
-                    if (masterActive && settings.normalizationEnabled) {
-                        le.enabled = true
-                        le.setTargetGain(settings.loudnessGainMb)
-                    } else {
-                        le.enabled = false
-                    }
-                }
-            }
+            DynamicsStatus.value = true
+            EffectsStatus.value = true
         }
     }
 

@@ -27,6 +27,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.atlas.music.dsp.AudioStudioPresets
+import com.atlas.music.dsp.BiquadCoefficients
 import com.atlas.music.util.EqCurves
 
 /** Signature satin gold for the studio — same value as the rest of the app. */
@@ -59,19 +61,23 @@ fun EqPresetTile(name: String, selected: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Canvas(modifier = Modifier.size(width = 96.dp, height = 38.dp)) {
-            val curves = EqCurves.gainsFor(name)
-            val flat = curves.isEmpty()
-            val n = 9
+            val previewBands = AudioStudioPresets.bandsFor(name)
+                .filter { it.enabled && kotlin.math.abs(it.gainDb) >= 0.05f }
+            val coeffs = previewBands.map { b -> BiquadCoefficients.compute(b.type, b.frequencyHz, b.gainDb, b.q, 48000) }
+            val sampleFreqs = doubleArrayOf(45.0, 90.0, 180.0, 360.0, 750.0, 1500.0, 3200.0, 7000.0, 14000.0)
+            val previewDb = sampleFreqs.map { f -> coeffs.sumOf { c -> c.magnitudeDb(f, 48000) }.toFloat().coerceIn(-8f, 8f) }
+            val flat = coeffs.isEmpty() || previewDb.all { kotlin.math.abs(it) < 0.1f }
+            val n = sampleFreqs.size
             val slot = size.width / n
             val bw = slot * 0.62f
             val mid = size.height / 2f
             if (flat) {
                 drawLine(barColor, androidx.compose.ui.geometry.Offset(0f, mid), androidx.compose.ui.geometry.Offset(size.width, mid), strokeWidth = 2.dp.toPx())
             } else {
-                curves.forEachIndexed { i, gain ->
-                    val h = kotlin.math.abs(gain) / EqCurves.BAND_MAX_MB.toFloat() * (mid - 1f)
+                previewDb.forEachIndexed { i, db ->
+                    val h = (kotlin.math.abs(db) / 8f * (mid - 1f)).coerceAtLeast(1.5f)
                     val x = i * slot + (slot - bw) / 2f
-                    if (gain >= 0) {
+                    if (db >= 0f) {
                         drawRoundRect(barColor, androidx.compose.ui.geometry.Offset(x, mid - h), androidx.compose.ui.geometry.Size(bw, h), androidx.compose.ui.geometry.CornerRadius(bw / 2f))
                     } else {
                         drawRoundRect(barColor, androidx.compose.ui.geometry.Offset(x, mid), androidx.compose.ui.geometry.Size(bw, h), androidx.compose.ui.geometry.CornerRadius(bw / 2f))

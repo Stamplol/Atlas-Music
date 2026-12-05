@@ -88,6 +88,7 @@ import com.atlas.music.ui.screens.PlaylistDetailScreen
 import com.atlas.music.ui.screens.QueueScreen
 import com.atlas.music.ui.screens.SearchScreen
 import com.atlas.music.ui.screens.SettingsScreen
+import com.atlas.music.ui.screens.ThemeMakerScreen
 import com.atlas.music.ui.screens.ToolsScreen
 import com.atlas.music.ui.viewmodel.ToolsViewModel
 import com.atlas.music.ui.screens.SmartListScreen
@@ -181,6 +182,7 @@ fun AtlasMusicApp() {
                         state = playerState,
                         onOpenNowPlaying = { navController.navigate("nowplaying") },
                         onTogglePlayPause = playerVm::togglePlayPause,
+                        onSkipPrevious = playerVm::skipPrevious,
                         onSkipNext = playerVm::skipNext,
                     )
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
@@ -325,12 +327,39 @@ fun AtlasMusicApp() {
                 )
             }
 
-            composable("search", enterTransition = { fadeIn(tween(210)) }, exitTransition = { fadeOut(tween(90)) }, popEnterTransition = { fadeIn(tween(210)) }, popExitTransition = { fadeOut(tween(90)) }) {
+            composable(
+                "search?q={q}&online={online}",
+                arguments = listOf(
+                    navArgument("q") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("online") { type = NavType.BoolType; defaultValue = false },
+                ),
+                enterTransition = { fadeIn(tween(210)) }, exitTransition = { fadeOut(tween(90)) }, popEnterTransition = { fadeIn(tween(210)) }, popExitTransition = { fadeOut(tween(90)) },
+            ) { entry ->
                 val searchVm: SearchViewModel = viewModel()
                 val state by searchVm.state.collectAsState()
+                val qArg = Uri.decode(entry.arguments?.getString("q") ?: "")
+                val onlineArg = entry.arguments?.getBoolean("online") ?: false
+                LaunchedEffect(qArg, onlineArg) {
+                    if (qArg.isNotBlank()) searchVm.applySeedQuery(qArg, onlineArg)
+                }
+                LaunchedEffect(state.statusBanner) {
+                    val msg = state.statusBanner ?: return@LaunchedEffect
+                    snackbar.showSnackbar(msg)
+                    searchVm.dismissBanner()
+                }
                 SearchScreen(
                     state = state,
                     onQueryChange = searchVm::onQueryChange,
+                    onSetScope = searchVm::setScope,
+                    onSearchOnline = searchVm::searchOnlineNow,
+                    onAddOnlineSong = searchVm::addOnlineSongToLibrary,
+                    onAddOnlinePlaylist = searchVm::addOnlinePlaylistToLibrary,
+                    onPlayCompletedTask = { task ->
+                        searchVm.playCompletedTaskIfLocal(task) { navController.navigate("downloads") }
+                    },
+                    onConfirmConsent = searchVm::confirmConsentAndProceed,
+                    onCancelConsent = searchVm::cancelConsentPrompt,
+                    onOpenDownloads = { navController.navigate("downloads") },
                     onClear = searchVm::clear,
                     onPlay = { track, list, index -> onPlayTracks(list, index) },
                     onToggleFavorite = onToggleFavorite,
@@ -393,6 +422,12 @@ fun AtlasMusicApp() {
                     onApplyUpdate = downloadsVm::applyYtdlpUpdate,
                     onRestoreBundled = downloadsVm::restoreBundledYtdlp,
                     onSetPlaylistMode = downloadsVm::setPlaylistMode,
+                    onSetConcurrency = downloadsVm::setConcurrency,
+                    onSetCreatePlaylist = downloadsVm::setCreatePlaylistOnEnqueue,
+                    onSetCustomPlaylistName = downloadsVm::setCustomPlaylistName,
+                    onSetCreateFolder = downloadsVm::setCreateDedicatedFolder,
+                    onSetCustomFolderName = downloadsVm::setCustomFolderName,
+                    onRebuildPlaylist = downloadsVm::rebuildFromInput,
                 )
             }
 
@@ -404,6 +439,15 @@ fun AtlasMusicApp() {
                     lastScanMs = lastScan,
                     onOpenDuplicates = { navController.navigate("duplicates") },
                     onOpenDownloads = { navController.navigate("downloads") },
+                    onOpenThemeMaker = { navController.navigate("thememaker") },
+                )
+            }
+
+            composable("thememaker", enterTransition = { fadeIn(tween(210)) }, exitTransition = { fadeOut(tween(90)) }, popEnterTransition = { fadeIn(tween(210)) }, popExitTransition = { fadeOut(tween(90)) }) {
+                val settingsVm: SettingsViewModel = viewModel()
+                ThemeMakerScreen(
+                    viewModel = settingsVm,
+                    onBack = { navController.popBackStack() },
                 )
             }
 
@@ -428,11 +472,13 @@ fun AtlasMusicApp() {
                     onSkipNext = playerVm::skipNext,
                     onSkipPrevious = playerVm::skipPrevious,
                     onSeekTo = playerVm::seekTo,
+                    onSeekRelative = playerVm::seekRelative,
                     onToggleShuffle = playerVm::toggleShuffle,
                     onCycleRepeatMode = playerVm::cycleRepeatMode,
                     onToggleFavorite = {
                         ServiceLocator.playbackConnection.toggleFavoriteCurrent()
                     },
+                    onAddToPlaylist = onAddToPlaylist,
                     onStartSleepTimer = playerVm::startSleepTimer,
                     onClearSleepTimer = playerVm::clearSleepTimer,
                     onOpenQueue = { navController.navigate("queue") },
@@ -447,14 +493,10 @@ fun AtlasMusicApp() {
                 val queueVm: QueueViewModel = viewModel()
                 QueueScreen(
                     viewModel = queueVm,
-                    currentTrackId = playerState.currentTrackId,
+                    playerState = playerState,
+                    onTogglePlayPause = playerVm::togglePlayPause,
                     onClose = { navController.popBackStack() },
-                    onPlayAt = { index ->
-                        ServiceLocator.playbackConnection.controller?.apply {
-                            seekTo(index, 0)
-                            if (!isPlaying) play()
-                        }
-                    },
+                    onPlayAt = { index -> queueVm.playAt(index) },
                 )
             }
 

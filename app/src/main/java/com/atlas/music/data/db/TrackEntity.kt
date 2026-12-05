@@ -99,6 +99,9 @@ data class DownloadTaskEntity(
     val error: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val completedAtMs: Long? = null,
+    val targetPlaylistId: Long? = null,
+    val targetPlaylistPosition: Int = 0,
+    val targetFolderName: String? = null,
 )
 
 enum class SmartPlaylist(val label: String) {

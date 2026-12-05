@@ -6,9 +6,11 @@ import com.atlas.music.data.db.TrackEntity
 import com.atlas.music.di.AtlasSettings
 import com.atlas.music.di.ServiceLocator
 import com.atlas.music.util.ArtworkStyle
+import com.atlas.music.util.CoverDisplayMode
 import com.atlas.music.util.SortOption
 import com.atlas.music.util.ThemeMode
 import com.atlas.music.playback.AtlasPlaybackService
+import com.atlas.music.ui.theme.CustomThemeConfig
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
@@ -27,8 +29,20 @@ class SettingsViewModel : ViewModel() {
         settingsRepo.lastScanMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     fun setTheme(mode: ThemeMode) = launch { settingsRepo.setTheme(mode) }
+    fun setCustomTheme(config: CustomThemeConfig, activate: Boolean = true) = launch {
+        settingsRepo.setCustomTheme(config, activate)
+    }
+    fun saveCustomThemePreset(config: CustomThemeConfig, activate: Boolean = true) = launch {
+        settingsRepo.saveCustomThemePreset(config, activate)
+    }
+    fun deleteSavedCustomTheme(id: String) = launch {
+        settingsRepo.deleteSavedCustomTheme(id)
+    }
     fun setDynamicColor(enabled: Boolean) = launch { settingsRepo.setDynamicColor(enabled) }
     fun setArtworkStyle(style: ArtworkStyle) = launch { settingsRepo.setArtworkStyle(style) }
+    fun setCoverDisplayMode(mode: CoverDisplayMode) = launch { settingsRepo.setCoverDisplayMode(mode) }
+    fun clearCoverCache() = launch { ServiceLocator.artworkRepository.clearAllCache() }
+    fun setFetchOnlineArtwork(enabled: Boolean) = launch { settingsRepo.setFetchOnlineArtwork(enabled) }
     fun setDefaultSort(sort: SortOption) = launch { settingsRepo.setDefaultSort(sort) }
     fun setCrossfade(enabled: Boolean) = launch { settingsRepo.setCrossfade(enabled) }
     fun setCrossfadeSeconds(seconds: Int) = launch { settingsRepo.setCrossfadeSeconds(seconds) }
@@ -37,6 +51,7 @@ class SettingsViewModel : ViewModel() {
     fun setNormalization(enabled: Boolean) = launch { settingsRepo.setNormalization(enabled) }
     fun setSleepTimerDefault(minutes: Int) = launch { settingsRepo.setSleepTimerDefault(minutes) }
     fun setDownloadFormat(format: String) = launch { settingsRepo.setDownloadFormat(format) }
+    fun setDownloadConcurrency(concurrency: Int) = launch { settingsRepo.setDownloadConcurrency(concurrency) }
     fun setAutoImportDownloads(enabled: Boolean) = launch { settingsRepo.setAutoImportDownloads(enabled) }
     fun setAutoCheckYtdlp(enabled: Boolean) = launch { settingsRepo.setAutoCheckYtdlp(enabled) }
     fun setDiagnostics(enabled: Boolean) = launch { settingsRepo.setDiagnostics(enabled) }

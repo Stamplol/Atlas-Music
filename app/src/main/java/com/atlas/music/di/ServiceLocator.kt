@@ -3,6 +3,7 @@ package com.atlas.music.di
 import android.content.Context
 import androidx.room.Room
 import com.atlas.music.data.db.AtlasDatabase
+import com.atlas.music.data.repo.ArtworkRepository
 import com.atlas.music.data.repo.MusicRepository
 import com.atlas.music.data.repo.PlaylistRepository
 import com.atlas.music.downloads.DownloadManager
@@ -30,6 +31,8 @@ object ServiceLocator {
         private set
     lateinit var ytdlpUpdater: YtdlpUpdater
         private set
+    lateinit var artworkRepository: ArtworkRepository
+        private set
     lateinit var lyricsRepository: com.atlas.music.data.repo.LyricsRepository
     lateinit var playbackConnection: PlaybackConnection
         private set
@@ -40,13 +43,15 @@ object ServiceLocator {
             if (initialized) return
             appContext = context.applicationContext
             database = Room.databaseBuilder(appContext, AtlasDatabase::class.java, "atlas_music.db")
-                .fallbackToDestructiveMigration() // v1 only; bump intentionally later
+                .addMigrations(AtlasDatabase.MIGRATION_3_4, AtlasDatabase.MIGRATION_4_5)
+                .fallbackToDestructiveMigration()
                 .build()
             settings = SettingsRepository(appContext)
             musicRepository = MusicRepository(appContext, database)
             playlistRepository = PlaylistRepository(database)
             downloadManager = DownloadManager(appContext, database, musicRepository, settings)
             ytdlpUpdater = YtdlpUpdater(appContext, settings)
+            artworkRepository = ArtworkRepository(appContext, database, settings)
             playbackConnection = PlaybackConnection(appContext).apply { connect() }
             lyricsRepository = com.atlas.music.data.repo.LyricsRepository(appContext)
             initialized = true

@@ -38,6 +38,8 @@ data class PlayerUiState(
     val shuffleEnabled: Boolean = false,
     val playbackSpeed: Float = 1f,
     val hasQueue: Boolean = false,
+    val currentQueueIndex: Int = 0,
+    val queueSize: Int = 0,
     val lastError: String? = null,
 )
 
@@ -55,6 +57,9 @@ class PlaybackConnection(private val context: Context) {
 
     private val _sleepTimerEndAt = MutableStateFlow<Long?>(null)
     val sleepTimerEndAt: StateFlow<Long?> = _sleepTimerEndAt.asStateFlow()
+
+    private val _queueVersion = MutableStateFlow(0L)
+    val queueVersion: StateFlow<Long> = _queueVersion.asStateFlow()
 
     var controller: MediaController? = null
         private set
@@ -109,7 +114,15 @@ class PlaybackConnection(private val context: Context) {
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) = syncFromPlayer()
         override fun onIsPlayingChanged(isPlaying: Boolean) = syncFromPlayer()
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { syncFromPlayer(); _state.value = _state.value.copy(lastError = null) }
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            _queueVersion.value += 1
+            syncFromPlayer()
+            _state.value = _state.value.copy(lastError = null)
+        }
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            _queueVersion.value += 1
+            syncFromPlayer()
+        }
         override fun onRepeatModeChanged(repeatMode: Int) = syncFromPlayer()
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = syncFromPlayer()
         override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) = syncFromPlayer()
@@ -144,6 +157,8 @@ class PlaybackConnection(private val context: Context) {
             shuffleEnabled = ctrl.shuffleModeEnabled,
             playbackSpeed = ctrl.playbackParameters.speed,
             hasQueue = ctrl.mediaItemCount > 0,
+            currentQueueIndex = ctrl.currentMediaItemIndex.coerceAtLeast(0),
+            queueSize = ctrl.mediaItemCount.coerceAtLeast(0),
             lastError = if (ctrl.isPlaying) null else _state.value.lastError,
         )
         val now = System.currentTimeMillis()
@@ -190,6 +205,22 @@ class PlaybackConnection(private val context: Context) {
 
     fun seekTo(positionMs: Long) { controller?.seekTo(positionMs) }
 
+    fun seekRelative(deltaMs: Long) {
+        val ctrl = controller ?: return
+        val dur = ctrl.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: Long.MAX_VALUE
+        val target = (ctrl.currentPosition + deltaMs).coerceIn(0L, dur)
+        ctrl.seekTo(target)
+        syncFromPlayer()
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        val ctrl = controller ?: return
+        if (index !in 0 until ctrl.mediaItemCount) return
+        ctrl.seekTo(index, 0L)
+        if (!ctrl.isPlaying) ctrl.play()
+        _queueVersion.value += 1
+    }
+
     fun toggleShuffle() { controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }
 
     fun cycleRepeatMode() {
@@ -230,6 +261,7 @@ class PlaybackConnection(private val context: Context) {
         val items = MediaItemFactory.fromTracks(tracks)
         ctrl.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0L)
         _state.value = _state.value.copy(lastError = null)
+        _queueVersion.value += 1
         ctrl.play()
     }
 
@@ -237,6 +269,7 @@ class PlaybackConnection(private val context: Context) {
         val ctrl = controller
         if (ctrl == null) { connect(); return }
         ctrl.addMediaItems(MediaItemFactory.fromTracks(tracks))
+        _queueVersion.value += 1
     }
 
     fun playNext(tracks: List<TrackEntity>) {
@@ -244,22 +277,49 @@ class PlaybackConnection(private val context: Context) {
         if (ctrl == null) { connect(); return }
         val index = (ctrl.currentMediaItemIndex + 1).coerceAtLeast(0)
         ctrl.addMediaItems(index, MediaItemFactory.fromTracks(tracks))
+        _queueVersion.value += 1
     }
 
     fun removeQueueItem(index: Int) {
         val ctrl = controller ?: return
-        if (index in 0 until ctrl.mediaItemCount) ctrl.removeMediaItem(index)
+        if (index in 0 until ctrl.mediaItemCount) {
+            ctrl.removeMediaItem(index)
+            _queueVersion.value += 1
+        }
     }
 
     fun moveQueueItem(from: Int, to: Int) {
         val ctrl = controller ?: return
-        if (from in 0 until ctrl.mediaItemCount && to in 0 until ctrl.mediaItemCount) {
+        if (from in 0 until ctrl.mediaItemCount && to in 0 until ctrl.mediaItemCount && from != to) {
             ctrl.moveMediaItem(from, to)
+            _queueVersion.value += 1
         }
+    }
+
+    fun clearUpNext() {
+        val ctrl = controller ?: return
+        val count = ctrl.mediaItemCount
+        val currentIdx = ctrl.currentMediaItemIndex.coerceAtLeast(0)
+        if (currentIdx + 1 < count) {
+            ctrl.removeMediaItems(currentIdx + 1, count)
+            _queueVersion.value += 1
+        }
+    }
+
+    fun shuffleUpNext() {
+        val ctrl = controller ?: return
+        val count = ctrl.mediaItemCount
+        val currentIdx = ctrl.currentMediaItemIndex.coerceAtLeast(0)
+        if (currentIdx + 2 >= count) return
+        val tail = (currentIdx + 1 until count).map { ctrl.getMediaItemAt(it) }.shuffled()
+        ctrl.removeMediaItems(currentIdx + 1, count)
+        ctrl.addMediaItems(tail)
+        _queueVersion.value += 1
     }
 
     fun clearQueue() {
         controller?.clearMediaItems()
+        _queueVersion.value += 1
         scope.launch { runCatching { ServiceLocator.settings.clearSavedQueue() } }
     }
 

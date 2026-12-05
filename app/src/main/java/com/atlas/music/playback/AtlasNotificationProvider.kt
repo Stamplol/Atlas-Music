@@ -84,13 +84,14 @@ class AtlasNotificationProvider(context: Context) : DefaultMediaNotificationProv
             putInt(DefaultMediaNotificationProvider.COMMAND_KEY_COMPACT_VIEW_INDEX, C.INDEX_UNSET)
         }
 
+        var nextCompactSlot = 0
         if (hasPrev && playerCommands.containsAny(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS)) {
             builder.add(
                 CommandButton.Builder()
                     .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
                     .setIconResId(androidx.media3.ui.R.drawable.exo_icon_previous)
                     .setDisplayName("Previous")
-                    .setExtras(compactExtras(0))
+                    .setExtras(compactExtras(nextCompactSlot++))
                     .build()
             )
         }
@@ -103,7 +104,7 @@ class AtlasNotificationProvider(context: Context) : DefaultMediaNotificationProv
                         else androidx.media3.ui.R.drawable.exo_icon_play
                     )
                     .setDisplayName(if (showPauseButton) "Pause" else "Play")
-                    .setExtras(compactExtras(1))
+                    .setExtras(compactExtras(nextCompactSlot++))
                     .build()
             )
         }
@@ -113,7 +114,7 @@ class AtlasNotificationProvider(context: Context) : DefaultMediaNotificationProv
                     .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                     .setIconResId(androidx.media3.ui.R.drawable.exo_icon_next)
                     .setDisplayName("Next")
-                    .setExtras(compactExtras(1))
+                    .setExtras(compactExtras(nextCompactSlot++))
                     .build()
             )
         }

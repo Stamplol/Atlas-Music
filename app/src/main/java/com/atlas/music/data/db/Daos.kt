@@ -190,6 +190,12 @@ interface PlayEventDao {
 
     @Query("SELECT COUNT(*) FROM play_events")
     fun observeCount(): Flow<Int>
+
+    @Query("SELECT * FROM play_events ORDER BY playedAtMs DESC")
+    fun observeAll(): Flow<List<PlayEventEntity>>
+
+    @Query("SELECT * FROM play_events ORDER BY playedAtMs DESC")
+    suspend fun getAll(): List<PlayEventEntity>
 }
 
 @Dao
@@ -199,6 +205,9 @@ interface DownloadDao {
 
     @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED','FETCHING_INFO','DOWNLOADING') ORDER BY createdAtMs ASC LIMIT 1")
     suspend fun nextActive(): DownloadTaskEntity?
+
+    @Query("SELECT * FROM download_tasks WHERE status = 'QUEUED' ORDER BY createdAtMs ASC LIMIT 1")
+    suspend fun nextQueued(): DownloadTaskEntity?
 
     @Query("SELECT * FROM download_tasks WHERE id = :id")
     suspend fun byId(id: Long): DownloadTaskEntity?
@@ -238,6 +247,9 @@ interface DownloadDao {
 
     @Query("SELECT EXISTS(SELECT 1 FROM download_tasks WHERE outputPath = :path)")
     suspend fun hasOutputPath(path: String): Boolean
+
+    @Query("SELECT thumbnailUrl FROM download_tasks WHERE outputPath = :path AND thumbnailUrl != '' LIMIT 1")
+    suspend fun findThumbnailByOutputPath(path: String): String?
 }
 
 @Dao

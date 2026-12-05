@@ -20,8 +20,10 @@ class PythonBridge(private val appContext: Context) {
         val pointer = File(updatesRoot, "ACTIVE")
         if (!pointer.isFile) return null
         val name = pointer.readText().trim()
-        if (name.isEmpty()) return null
-        val dir = File(updatesRoot, name)
+        if (name.isEmpty() || name.contains('/') || name.contains('\\') || name.contains("..")) return null
+        val rootCanonical = runCatching { updatesRoot.canonicalFile }.getOrNull() ?: return null
+        val dir = runCatching { File(rootCanonical, name).canonicalFile }.getOrNull() ?: return null
+        if (!dir.path.startsWith(rootCanonical.path + File.separator)) return null
         return if (dir.isDirectory) dir else null
     }
 
@@ -62,11 +64,14 @@ class PythonBridge(private val appContext: Context) {
 
     fun fetchInfo(url: String): JSONObject = call("fetch_info", url, "best")
 
-    /** Flat-list a playlist's playable entries. Pure network metadata; never downloads media. */
-    fun listPlaylistEntries(url: String): JSONObject = call("list_playlist_entries", url)
+    /** Flat-list a playlist's or artist channel's playable entries. Pure metadata; never downloads media. */
+    fun listPlaylistEntries(url: String, limit: Int = 50): JSONObject = call("list_playlist_entries", url, limit.toString())
 
     /** Search YouTube / SoundCloud for a query. Flat entries only, never downloads. */
     fun search(query: String, provider: String, limit: Int = 8): JSONObject = call("search", query, provider, limit.toString())
+
+    /** Search YouTube specifically for playlists matching [query]. */
+    fun searchPlaylists(query: String, limit: Int = 6): JSONObject = call("search_playlists", query, limit.toString())
 
     fun download(
         url: String,

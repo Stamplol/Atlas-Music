@@ -69,6 +69,22 @@ class UrlValidatorTest {
         val canonical = UrlValidator.canonicalUrl("https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf&si=abc123")
         assertEquals("https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", canonical)
     }
+
+    @Test fun acceptsChannelHandlesAndChannelIds() {
+        val handle = UrlValidator.parse("https://www.youtube.com/@DaftPunk")
+        assertNotNull(handle)
+        assertTrue(handle!!.isPlaylist)
+        assertEquals("https://www.youtube.com/@DaftPunk/videos", UrlValidator.canonicalPlaylistUrl("https://www.youtube.com/@DaftPunk"))
+        assertEquals("https://www.youtube.com/@DaftPunk/releases", UrlValidator.canonicalPlaylistUrl("https://www.youtube.com/@DaftPunk/releases"))
+
+        val cid = UrlValidator.parse("https://music.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw")
+        assertNotNull(cid)
+        assertTrue(cid!!.isPlaylist)
+        assertEquals(
+            "https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw/videos",
+            UrlValidator.canonicalUrl("https://music.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw"),
+        )
+    }
 }
 
 class PlaylistLinkTest {

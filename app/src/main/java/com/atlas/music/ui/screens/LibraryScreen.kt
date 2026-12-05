@@ -1,6 +1,7 @@
 package com.atlas.music.ui.screens
 
 import com.atlas.music.ui.components.AtlasIconButton
+import com.atlas.music.ui.components.TrackCoverArt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
@@ -60,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.atlas.music.data.db.PlaylistEntity
 import com.atlas.music.data.db.SmartPlaylist
+import com.atlas.music.data.db.TrackEntity
 import com.atlas.music.ui.components.AlbumArt
 import com.atlas.music.ui.components.TrackListContent
 import com.atlas.music.ui.viewmodel.LibraryViewModel
@@ -94,6 +97,7 @@ fun LibraryScreen(
     var tab by remember(initialTab) { mutableStateOf(initialTab.coerceIn(0, 5)) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var showCreatePlaylist by remember { mutableStateOf(false) }
+    var showRebuildDialog by remember { mutableStateOf(false) }
     val state by viewModel.state.collectAsState()
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -142,6 +146,12 @@ fun LibraryScreen(
             }
         }
 
+        val albumCoverTracks = remember(tracks) {
+            tracks.groupBy { it.album }.mapValues { (_, albumTracks) ->
+                albumTracks.firstOrNull { it.albumId != 0L } ?: albumTracks.firstOrNull()
+            }
+        }
+
         when (tab) {
             0 -> Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (tracks.isNotEmpty()) {
@@ -184,6 +194,7 @@ fun LibraryScreen(
                 emptyBody = "Albums appear here after you scan your library.",
                 onClick = onOpenAlbum,
                 rowKey = { "album-$it" },
+                coverTrackForName = { name -> albumCoverTracks[name] },
             )
             2 -> CountList(
                 items = state.artistCounts.map { it.name to it.count },
@@ -205,7 +216,10 @@ fun LibraryScreen(
             )
             5 -> PlaylistsList(
                 playlists = state.playlists,
+                importMessage = state.playlistImportMessage,
+                onDismissImportMessage = viewModel::dismissImportMessage,
                 onCreate = { showCreatePlaylist = true },
+                onImport = { showRebuildDialog = true },
                 onOpenPlaylist = onOpenPlaylist,
                 onOpenSmart = onOpenSmart,
                 onOpenDuplicates = onOpenDuplicates,
@@ -222,6 +236,18 @@ fun LibraryScreen(
             },
         )
     }
+
+    if (showRebuildDialog) {
+        com.atlas.music.ui.components.RebuildPlaylistDialog(
+            initialConfirmed = state.authorizedDownloadConfirmed,
+            busy = state.rebuildingPlaylist,
+            onDismiss = { showRebuildDialog = false },
+            onSubmit = { name, rawInput, confirmed, createFolder ->
+                showRebuildDialog = false
+                viewModel.rebuildPlaylist(name, rawInput, confirmed, createFolder)
+            },
+        )
+    }
 }
 
 @Composable
@@ -231,6 +257,7 @@ private fun CountList(
     emptyBody: String,
     onClick: (String) -> Unit,
     rowKey: (String) -> String,
+    coverTrackForName: ((String) -> TrackEntity?)? = null,
 ) {
     if (items.isEmpty()) {
         com.atlas.music.ui.components.EmptyState(emptyTitle, emptyBody)
@@ -238,7 +265,11 @@ private fun CountList(
     }
     LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 110.dp)) {
         items(items, key = { rowKey(it.first) }) { (name, count) ->
-            CollectionRow(title = name, subtitle = "$count ${if (count == 1) "track" else "tracks"}") { onClick(name) }
+            CollectionRow(
+                title = name,
+                subtitle = "$count ${if (count == 1) "track" else "tracks"}",
+                coverTrack = coverTrackForName?.invoke(name),
+            ) { onClick(name) }
         }
     }
 }
@@ -278,12 +309,31 @@ private fun FoldersList(
 @Composable
 private fun PlaylistsList(
     playlists: List<PlaylistEntity>,
+    importMessage: String?,
+    onDismissImportMessage: () -> Unit,
     onCreate: () -> Unit,
+    onImport: () -> Unit,
     onOpenPlaylist: (Long) -> Unit,
     onOpenSmart: (SmartPlaylist) -> Unit,
     onOpenDuplicates: () -> Unit,
 ) {
     LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 110.dp)) {
+        if (!importMessage.isNullOrBlank()) {
+            item {
+                androidx.compose.material3.Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).clickable(onClick = onDismissImportMessage),
+                ) {
+                    Text(
+                        importMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+        }
         item {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -291,10 +341,17 @@ private fun PlaylistsList(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Auto mixes", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FilledTonalButton(onClick = onCreate) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("New playlist")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = onImport) {
+                        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Import")
+                    }
+                    FilledTonalButton(onClick = onCreate) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New")
+                    }
                 }
             }
         }
@@ -328,17 +385,27 @@ private fun CollectionRow(
     title: String,
     subtitle: String,
     icon: ImageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+    coverTrack: TrackEntity? = null,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        if (coverTrack != null) {
+            TrackCoverArt(
+                track = coverTrack,
+                size = 44.dp,
+                cornerRadius = 8.dp,
+                showStrip = false,
+            )
+        } else {
+            Box(
+                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            }
         }
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {

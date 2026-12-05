@@ -19,6 +19,8 @@ object UrlValidator {
     // and IDs must match YouTube's real ID alphabet. Never pass raw input to yt-dlp.
     private val VIDEO_ID = Regex("^[A-Za-z0-9_-]{10,12}$")
     private val PLAYLIST_ID = Regex("^[A-Za-z0-9_-]{10,64}$")
+    private val YT_HANDLE = Regex("""^/@([A-Za-z0-9._-]{2,60})(?:/(videos|releases|playlists|streams))?/?$""")
+    private val YT_CHANNEL = Regex("""^/(channel/UC[A-Za-z0-9_-]{10,40}|c/[A-Za-z0-9._-]{2,60}|user/[A-Za-z0-9._-]{2,60})(?:/(videos|releases|playlists))?/?$""")
 
     private val VIDEO_HOSTS = setOf(
         "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
@@ -104,6 +106,14 @@ object UrlValidator {
             if (list != null && PLAYLIST_ID.matches(list)) return YoutubeLink(null, list, isPlaylist = true)
             return null
         }
+        YT_HANDLE.matchEntire(path)?.let { m ->
+            val tab = m.groupValues[2].ifBlank { "videos" }
+            return YoutubeLink(videoId = null, playlistId = "ytchan:@${m.groupValues[1]}/$tab", isPlaylist = true)
+        }
+        YT_CHANNEL.matchEntire(path)?.let { m ->
+            val tab = m.groupValues[2].ifBlank { "videos" }
+            return YoutubeLink(videoId = null, playlistId = "ytchan:${m.groupValues[1]}/$tab", isPlaylist = true)
+        }
         return null
     }
 
@@ -123,17 +133,22 @@ object UrlValidator {
             link.provider == "soundcloud" -> {
                 "https://soundcloud.com/${link.videoId?.removePrefix("sc:") ?: return null}"
             }
+            link.playlistId?.startsWith("ytchan:") == true -> {
+                val chanPath = link.playlistId.removePrefix("ytchan:")
+                "https://www.youtube.com/$chanPath"
+            }
             link.videoId != null -> "https://www.youtube.com/watch?v=${link.videoId}"
             link.playlistId != null -> "https://www.youtube.com/playlist?list=${link.playlistId}"
             else -> null
         }
     }
 
-    /** Canonical playlist URL for batch listing (works for watch+list URLs too). */
+    /** Canonical playlist or channel collection URL for batch listing. */
     fun canonicalPlaylistUrl(raw: String): String? {
         val link = parse(raw) ?: return null
         return when {
             link.provider == "soundcloud" && link.isPlaylist -> canonicalUrl(raw)
+            link.playlistId?.startsWith("ytchan:") == true -> canonicalUrl(raw)
             else -> {
                 val playlistId = link.playlistId ?: return null
                 "https://www.youtube.com/playlist?list=$playlistId"

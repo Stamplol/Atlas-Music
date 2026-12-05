@@ -6,10 +6,52 @@ strings/ints and return JSON strings so failures are always serializable.
 """
 import base64
 import hashlib
+import ipaddress
 import json
 import os
+import socket
 import sys
 import traceback
+import urllib.parse
+
+
+_MAX_COVER_BYTES = 6 * 1024 * 1024  # 6 MB ceiling for downloaded cover images
+
+
+def _is_safe_public_url(url):
+    """Allow only https URLs whose host resolves strictly to public IP space."""
+    if not url or not isinstance(url, str) or len(url) > 2048:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+        return False
+    try:
+        port = parsed.port or 443
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+            if getattr(ip_obj, "ipv4_mapped", None):
+                ip_obj = ip_obj.ipv4_mapped
+            if (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or
+                    ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _sync_id3_size(blob, offset):
@@ -304,12 +346,74 @@ def search(query, provider, limit=6):
         })
     return json.dumps({"ok": True, "provider": provider, "query": clean, "entries": entries})
 
-def list_playlist_entries(url):
-    """List videos in a YouTube playlist (flat). Never downloads media.
+def search_playlists(query, limit=6):
+    """Search YouTube for playlists matching a query (flat metadata only)."""
+    import urllib.parse
+    clean = (query or "").strip()[:120]
+    if not clean:
+        return json.dumps({"ok": False, "error": "Type an artist, album, or vibe to search playlists."})
+    try:
+        n = max(1, min(int(limit or 6), 12))
+    except (TypeError, ValueError):
+        n = 6
+    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(clean)}&sp=EgIQAw%3D%3D"
+    try:
+        yt_dlp = _import_ytdlp()
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "ignoreerrors": True,
+            "socket_timeout": 15,
+            "retries": 1,
+            "extract_flat": True,
+            "playlistend": n,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(search_url, download=False)
+    except Exception as exc:
+        msg = str(exc) or "Playlist search failed"
+        return json.dumps({"ok": False, "error": msg[:300]})
+
+    entries = []
+    for e in (info or {}).get("entries") or []:
+        if not e:
+            continue
+        pid = e.get("id")
+        url = e.get("url") or e.get("webpage_url")
+        if pid and not (url or "").startswith("http"):
+            url = f"https://www.youtube.com/playlist?list={pid}"
+        if not url:
+            continue
+        thumbs = e.get("thumbnails") or []
+        thumb = None
+        if isinstance(thumbs, list) and thumbs:
+            try:
+                thumb = max(thumbs, key=lambda t: (t.get("width") or 0)).get("url")
+            except Exception:
+                thumb = thumbs[-1].get("url") if isinstance(thumbs[-1], dict) else None
+        if not thumb:
+            thumb = e.get("thumbnail")
+        entries.append({
+            "id": str(pid or url),
+            "title": e.get("title") or "Untitled playlist",
+            "uploader": e.get("uploader") or e.get("channel") or "YouTube playlist",
+            "count": e.get("playlist_count") or 0,
+            "thumbnail": thumb,
+            "url": url,
+        })
+    return json.dumps({"ok": True, "provider": "youtube", "query": clean, "entries": entries})
+
+
+def list_playlist_entries(url, limit=50):
+    """List videos in a YouTube playlist or artist channel (flat). Never downloads media.
 
     Returns JSON {ok, count, title, uploader, entries:[{id,title,duration,thumbnail}]}.
     Private/deleted placeholders are skipped, matching AuraFetch's batch logic.
     """
+    try:
+        n_limit = max(1, min(int(limit or 50), 150))
+    except (TypeError, ValueError):
+        n_limit = 50
     try:
         yt_dlp = _import_ytdlp()
         skip_titles = {"[private video]", "[deleted video]", "private video", "deleted video"}
@@ -319,13 +423,14 @@ def list_playlist_entries(url):
             "skip_download": True,
             "extract_flat": True,
             "ignoreerrors": True,
+            "playlistend": n_limit,
             "socket_timeout": 15,
             "retries": 2,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
-            return json.dumps({"ok": False, "error": "Playlist appears empty or unavailable."})
+            return json.dumps({"ok": False, "error": "Playlist or channel appears empty or unavailable."})
         if "entries" not in info:
             # Single video — treat as list of one so the caller can always batch-upgrade
             entries = [{"id": info.get("id"), "title": info.get("title"), "url": info.get("webpage_url") or url,
@@ -353,13 +458,20 @@ def list_playlist_entries(url):
             entry_url = e.get("url") or e.get("webpage_url") or (f"https://www.youtube.com/watch?v={e.get('id')}" if e.get("id") else None)
             if not entry_url:
                 continue
+            if entry_url.startswith("http") is False and e.get("id"):
+                entry_url = f"https://www.youtube.com/watch?v={e.get('id')}"
+            thumbs = e.get("thumbnails") or []
+            thumb = e.get("thumbnail")
+            if not thumb and isinstance(thumbs, list) and thumbs:
+                thumb = thumbs[-1].get("url") if isinstance(thumbs[-1], dict) else None
             entry_title = e.get("title") or _title_from_url(entry_url) or "Track %d" % (len(clean) + 1)
             clean.append({"id": e.get("id"), "title": entry_title,
                           "url": entry_url, "duration": e.get("duration"),
-                          "thumbnail": e.get("thumbnail")})
+                          "thumbnail": thumb})
         return json.dumps({"ok": True, "is_playlist": True, "count": len(clean),
-                           "title": info.get("title"), "uploader": info.get("uploader") or info.get("channel"),
-                           "entries": clean[:200]})
+                           "title": info.get("title") or info.get("channel") or "Collection",
+                           "uploader": info.get("uploader") or info.get("channel"),
+                           "entries": clean[:n_limit]})
     except Exception as exc:
         message = str(exc) or "Couldn't read the playlist."
         return json.dumps({"ok": False, "error": message[:400]})
@@ -397,14 +509,32 @@ def embed_cover(path, cover_url):
 
     if not path or not os.path.isfile(path):
         return json.dumps({"ok": False, "error": "file not found"})
-    if not cover_url:
-        return json.dumps({"ok": False, "error": "no cover url"})
+    if not cover_url or not _is_safe_public_url(cover_url):
+        return json.dumps({"ok": False, "error": "invalid or unsafe cover url"})
 
     try:
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                abs_url = urllib.parse.urljoin(req.full_url, newurl)
+                if not _is_safe_public_url(abs_url):
+                    raise ValueError("Blocked unsafe redirect target")
+                return super().redirect_request(req, fp, code, msg, headers, abs_url)
+
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
         req = urllib.request.Request(cover_url, headers={"User-Agent": "AtlasMusic/1.0 (Android)"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            image_bytes = resp.read()
-        mime = resp.headers.get_content_type() if hasattr(resp.headers, 'get_content_type') else (resp.headers.get("Content-Type", "image/jpeg")).split(";")[0].strip().lower()
+        chunks = []
+        total_read = 0
+        with opener.open(req, timeout=15) as resp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > _MAX_COVER_BYTES:
+                    return json.dumps({"ok": False, "error": "cover exceeds 6 MB size limit"})
+                chunks.append(chunk)
+            image_bytes = b"".join(chunks)
+            mime = resp.headers.get_content_type() if hasattr(resp.headers, 'get_content_type') else (resp.headers.get("Content-Type", "image/jpeg")).split(";")[0].strip().lower()
         if mime not in ("image/jpeg", "image/png", "image/webp"):
             mime = "image/jpeg"
     except Exception as exc:

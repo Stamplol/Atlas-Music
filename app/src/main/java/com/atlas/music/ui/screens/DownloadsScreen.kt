@@ -98,10 +98,17 @@ fun DownloadsScreen(
     onApplyUpdate: () -> Unit,
     onRestoreBundled: () -> Unit,
     onSetPlaylistMode: (Boolean) -> Unit,
+    onSetConcurrency: (Int) -> Unit = {},
+    onSetCreatePlaylist: (Boolean) -> Unit = {},
+    onSetCustomPlaylistName: (String) -> Unit = {},
+    onSetCreateFolder: (Boolean) -> Unit = {},
+    onSetCustomFolderName: (String) -> Unit = {},
+    onRebuildPlaylist: (name: String, rawInput: String, confirmed: Boolean, createFolder: Boolean) -> Unit = { _, _, _, _ -> },
     onBack: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    var showRebuildDialog by remember { mutableStateOf(false) }
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Downloads", fontWeight = FontWeight.ExtraBold) },
@@ -125,7 +132,16 @@ fun DownloadsScreen(
             return@LazyColumn
         }
 
-        item { PasteCard(context = context, state = state, onUrlChange = onUrlChange, onFetchPreview = onSubmitSearchOrUrl, onSetSearchProvider = onSetSearchProvider) }
+        item {
+            PasteCard(
+                context = context,
+                state = state,
+                onUrlChange = onUrlChange,
+                onFetchPreview = onSubmitSearchOrUrl,
+                onSetSearchProvider = onSetSearchProvider,
+                onOpenRebuildDialog = { showRebuildDialog = true },
+            )
+        }
         state.searchError?.let { error -> item { ErrorBanner(error) } }
 
         state.searchResults.takeIf { it.isNotEmpty() && state.url.trim().isNotBlank() && !state.url.startsWith("http", ignoreCase = true) }?.let { results ->
@@ -153,15 +169,32 @@ fun DownloadsScreen(
                     onConsentChange = onConsentChange,
                     onStartDownload = onStartDownload,
                     onSetPlaylistMode = onSetPlaylistMode,
+                    onSetCreatePlaylist = onSetCreatePlaylist,
+                    onSetCustomPlaylistName = onSetCustomPlaylistName,
+                    onSetCreateFolder = onSetCreateFolder,
+                    onSetCustomFolderName = onSetCustomFolderName,
                 )
             }
+        }
+
+        item {
+            ConcurrencyBar(
+                concurrency = state.concurrency,
+                onSelect = onSetConcurrency,
+            )
         }
 
         val active = state.tasks.filter { DownloadStateMachine.isActive(it.status) }
         val finished = state.tasks.filter { DownloadStateMachine.isTerminal(it.status) }
 
         if (active.isNotEmpty()) {
-            item { QueueHeader("In progress", "${active.size} ${if (active.size == 1) "item" else "items"}") }
+            val runningCount = active.count { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.FETCHING_INFO }
+            item {
+                QueueHeader(
+                    "In progress",
+                    "$runningCount running · ${active.size} ${if (active.size == 1) "item" else "items"}",
+                )
+            }
             items(active, key = { "active-${it.id}" }) { task ->
                 DownloadTaskRow(task, onCancel = onCancel, onRetry = onRetry, onDelete = onDelete)
             }
@@ -202,6 +235,18 @@ fun DownloadsScreen(
         item { LegalNote() }
     }
     }
+
+    if (showRebuildDialog) {
+        com.atlas.music.ui.components.RebuildPlaylistDialog(
+            initialConfirmed = state.consentAccepted,
+            busy = state.rebuilding,
+            onDismiss = { showRebuildDialog = false },
+            onSubmit = { name, rawInput, confirmed, createFolder ->
+                showRebuildDialog = false
+                onRebuildPlaylist(name, rawInput, confirmed, createFolder)
+            },
+        )
+    }
 }
 
 @Composable
@@ -211,6 +256,7 @@ private fun PasteCard(
     onUrlChange: (String) -> Unit,
     onFetchPreview: () -> Unit,
     onSetSearchProvider: (String) -> Unit,
+    onOpenRebuildDialog: () -> Unit,
 ) {
     val isUrl = state.url.trim().startsWith("http://", ignoreCase = true) || state.url.trim().startsWith("https://", ignoreCase = true)
     Card(
@@ -262,6 +308,14 @@ private fun PasteCard(
                 } else {
                     Text(if (isUrl) "Analyze link" else "Search")
                 }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = onOpenRebuildDialog,
+                enabled = !state.rebuilding,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Import playlist or tracklist", maxLines = 1, softWrap = false)
             }
         }
     }
@@ -354,6 +408,10 @@ private fun PreviewCard(
     onConsentChange: (Boolean) -> Unit,
     onStartDownload: () -> Unit,
     onSetPlaylistMode: (Boolean) -> Unit,
+    onSetCreatePlaylist: (Boolean) -> Unit,
+    onSetCustomPlaylistName: (String) -> Unit,
+    onSetCreateFolder: (Boolean) -> Unit,
+    onSetCustomFolderName: (String) -> Unit,
 ) {
     val wholePlaylist = preview.playlistOnly || (preview.isPlaylist && state.playlistMode)
     val blockedSoundCloud = preview.provider == "soundcloud" && !preview.playlistOnly && !com.atlas.music.util.SoundCloudGate.licenseAllowsDownload(preview.license)
@@ -425,6 +483,55 @@ private fun PreviewCard(
                     }
                     if (preview.playlistEntries.size > 5) {
                         Text("… and ${preview.playlistEntries.size - 5} more", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 22.dp, top = 2.dp))
+                    }
+                }
+                if (wholePlaylist) {
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Create Atlas playlist", style = MaterialTheme.typography.titleSmall)
+                            Text("Adds tracks automatically in order", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = state.createPlaylistOnEnqueue, onCheckedChange = onSetCreatePlaylist)
+                    }
+                    if (state.createPlaylistOnEnqueue) {
+                        OutlinedTextField(
+                            value = state.customPlaylistName,
+                            onValueChange = onSetCustomPlaylistName,
+                            label = { Text("Playlist name") },
+                            placeholder = { Text(preview.playlistTitle.ifBlank { "My Playlist" }) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Save into a new folder", style = MaterialTheme.typography.titleSmall)
+                            val previewSub = com.atlas.music.util.NetworkSecurity.sanitizeFolderSegment(
+                                state.customFolderName.ifBlank { state.customPlaylistName.ifBlank { preview.playlistTitle } }
+                            ) ?: "Playlist"
+                            Text(
+                                "Subfolder: Music/Atlas Music/$previewSub/",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Switch(checked = state.createDedicatedFolder, onCheckedChange = onSetCreateFolder)
+                    }
+                    if (state.createDedicatedFolder) {
+                        OutlinedTextField(
+                            value = state.customFolderName,
+                            onValueChange = onSetCustomFolderName,
+                            label = { Text("Folder name") },
+                            placeholder = { Text(preview.playlistTitle.ifBlank { "Playlist Folder" }) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -509,6 +616,35 @@ private fun FormatChip(value: String, label: String, selected: String, onSelect:
         onClick = { onSelect(value) },
         label = { Text(label) },
     )
+}
+
+@Composable
+private fun ConcurrencyBar(concurrency: Int, onSelect: (Int) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Parallel downloads", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Run up to $concurrency track${if (concurrency == 1) "" else "s"} at once",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(1, 2, 3, 4).forEach { count ->
+                FilterChip(
+                    selected = concurrency == count,
+                    onClick = { onSelect(count) },
+                    label = { Text("${count}×", maxLines = 1) },
+                )
+            }
+        }
+    }
 }
 
 @Composable

@@ -13,19 +13,22 @@ import com.atlas.music.R
 import com.atlas.music.data.db.DownloadStatus
 import com.atlas.music.data.db.DownloadTaskEntity
 import com.atlas.music.di.ServiceLocator
+import com.atlas.music.util.DownloadStateMachine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Sequential download queue. Lives as a foreground service so an in-progress
- * download survives the UI being closed. Never used for anything but downloads.
+ * Parallel download worker foreground service. Lives as a foreground service so
+ * concurrent downloads survive the UI being closed. Never used for anything else.
  */
 class DownloadForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeTasks = ConcurrentHashMap<Long, DownloadTaskEntity>()
     private var running = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -53,6 +56,7 @@ class DownloadForegroundService : Service() {
                 }
             } finally {
                 running = false
+                activeTasks.clear()
                 // Queue drained — stop cleanly, leaving the last result visible in Downloads.
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -61,31 +65,93 @@ class DownloadForegroundService : Service() {
     }
 
     private fun updateNotification(task: DownloadTaskEntity) {
+        if (DownloadStateMachine.isTerminal(task.status)) {
+            activeTasks.remove(task.id)
+        } else {
+            activeTasks[task.id] = task
+        }
         val notification = buildNotification(task)
         val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
         manager.notify(NOTIFICATION_ID, notification)
     }
 
-    private fun buildNotification(task: DownloadTaskEntity?): Notification {
+    private fun buildNotification(latestTask: DownloadTaskEntity?): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val title = when {
-            task == null -> "Downloads"
-            task.status == DownloadStatus.FETCHING_INFO -> "Reading link…"
-            task.status == DownloadStatus.DOWNLOADING -> "Downloading “${task.title.take(60)}”"
-            task.status == DownloadStatus.COMPLETED -> "Saved “${task.title.take(60)}”"
-            task.status == DownloadStatus.FAILED -> "Download failed"
-            task.status == DownloadStatus.CANCELLED -> "Download cancelled"
-            else -> "Queued “${task.title.take(60)}”"
+        val inFlight = activeTasks.values.filter {
+            it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.FETCHING_INFO
         }
-        val progress = if (task != null && task.status == DownloadStatus.DOWNLOADING) (task.progress * 100).toInt() else 0
-        val indeterminate = task?.status == DownloadStatus.FETCHING_INFO
+        val title: String
+        val subtitle: String?
+        val progress: Int
+        val indeterminate: Boolean
+        val ongoing: Boolean
+
+        when {
+            inFlight.size > 1 -> {
+                val downloading = inFlight.filter { it.status == DownloadStatus.DOWNLOADING }
+                val avgProgress = if (downloading.isNotEmpty()) {
+                    downloading.map { it.progress.coerceIn(0f, 1f) }.average().toFloat()
+                } else 0f
+                progress = (avgProgress * 100).toInt()
+                title = "Downloading ${inFlight.size} tracks · $progress%"
+                val first = (downloading.firstOrNull() ?: inFlight.first()).title.take(36)
+                subtitle = "$first + ${inFlight.size - 1} more"
+                indeterminate = downloading.isEmpty()
+                ongoing = true
+            }
+            inFlight.size == 1 -> {
+                val t = inFlight.first()
+                title = if (t.status == DownloadStatus.FETCHING_INFO) "Reading “${t.title.take(50)}”…" else "Downloading “${t.title.take(55)}”"
+                subtitle = null
+                progress = if (t.status == DownloadStatus.DOWNLOADING) (t.progress * 100).toInt() else 0
+                indeterminate = t.status == DownloadStatus.FETCHING_INFO
+                ongoing = true
+            }
+            latestTask == null -> {
+                title = "Downloads"
+                subtitle = null
+                progress = 0
+                indeterminate = false
+                ongoing = false
+            }
+            latestTask.status == DownloadStatus.COMPLETED -> {
+                title = "Saved “${latestTask.title.take(60)}”"
+                subtitle = null
+                progress = 100
+                indeterminate = false
+                ongoing = false
+            }
+            latestTask.status == DownloadStatus.FAILED -> {
+                title = "Download failed"
+                subtitle = latestTask.error?.take(60)
+                progress = 0
+                indeterminate = false
+                ongoing = false
+            }
+            latestTask.status == DownloadStatus.CANCELLED -> {
+                title = "Download cancelled"
+                subtitle = null
+                progress = 0
+                indeterminate = false
+                ongoing = false
+            }
+            else -> {
+                title = "Queued “${latestTask.title.take(60)}”"
+                subtitle = null
+                progress = 0
+                indeterminate = false
+                ongoing = true
+            }
+        }
+
         return NotificationCompat.Builder(this, AtlasApplication.CHANNEL_DOWNLOADS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
-            .setOngoing(task != null && task.status == DownloadStatus.DOWNLOADING)
+            .apply { if (!subtitle.isNullOrBlank()) setContentText(subtitle) }
+            .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
             .setProgress(100, progress, indeterminate)
             .setContentIntent(open)

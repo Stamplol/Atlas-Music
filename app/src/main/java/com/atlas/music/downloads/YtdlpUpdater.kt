@@ -2,6 +2,7 @@ package com.atlas.music.downloads
 
 import android.content.Context
 import com.atlas.music.di.SettingsRepository
+import com.atlas.music.util.NetworkSecurity
 import com.atlas.music.util.YtdlpVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,6 +43,9 @@ class YtdlpUpdater(
     private val client = OkHttpClient.Builder()
         .callTimeout(60, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
+        .followSslRedirects(false)
+        .dns(NetworkSecurity.safePublicDns)
+        .addNetworkInterceptor(NetworkSecurity.httpsOnlyInterceptor)
         .build()
 
     private val bridge = PythonBridge(appContext)
@@ -78,6 +82,7 @@ class YtdlpUpdater(
             }
             val wheel = findWheel(latest.toString()) ?: return@withContext UpdateResult.Failed("No wheel for yt-dlp $latest found on PyPI.")
             val wheelFile = File(appContext.cacheDir, "yt_dlp-$latest.whl")
+            check(NetworkSecurity.isSafeHttpsUrl(wheel.url)) { "Refused unsafe download URL" }
             downloadTo(wheel.url, wheelFile)
             val actualSha = sha256OfFile(wheelFile)
             if (!actualSha.equals(wheel.sha256, ignoreCase = true)) {
